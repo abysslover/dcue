@@ -40,6 +40,9 @@ pub(super) fn kind_color(k: CatalogKind) -> u32 {
 pub(super) enum HitAction {
     Overview,
     Refresh,
+    Reorganize,
+    ScanSsh,
+    SelectHost(String),
     SearchBox,
     KindFilter(Option<CatalogKind>),
     DomainFilter(Option<String>),
@@ -82,6 +85,15 @@ pub(super) fn apply_hit_action(st: &mut GuiState, act: HitAction) {
         }
         HitAction::Refresh => {
             st.refresh();
+        }
+        HitAction::Reorganize => {
+            st.reorganize_active_host();
+        }
+        HitAction::ScanSsh => {
+            st.scan_ssh();
+        }
+        HitAction::SelectHost(alias) => {
+            st.select_host(&alias);
         }
         HitAction::SearchBox => {
             st.search_focused = true;
@@ -150,6 +162,10 @@ pub(super) fn apply_key(st: &mut GuiState, key: GuiKey, viewport_h: i32) -> (boo
         }
         GuiKey::Char('r') => {
             st.refresh();
+            (false, true)
+        }
+        GuiKey::Char('o') => {
+            st.reorganize_active_host();
             (false, true)
         }
         GuiKey::Char('c') => {
@@ -285,17 +301,20 @@ pub(super) fn render_frame<S: DrawSurface>(
     c.fill_rect(0, 0, width, height, COL_BG);
 
     // === 1. Top Header Bar ===
-    let header_h = 112;
+    let header_h = 140;
     c.fill_rect(0, 0, width, header_h, COL_PANEL);
     c.line(0, header_h - 1, width, header_h - 1, COL_BORDER);
 
-    // Brand & controls row
+    // Row 1 (y = 8): Brand & primary controls
     c.fill_rect(12, 8, 22, 22, COL_ACCENT);
     c.text(19, 23, "d", COL_BG, true, 16);
-    let title = format!("dcue v{}  |  {}", st.snap.version, st.snap.registry_dir);
-    c.text(42, 23, &title, COL_INK, true, width - 380);
+    let title = format!(
+        "dcue v{}  |  [{}] {}",
+        st.snap.version, st.active_host, st.snap.registry_dir
+    );
+    c.text(42, 23, &title, COL_INK, true, (width - 510).max(140));
 
-    // Doctor badge
+    // Doctor badge + Reorganize + Overview + Refresh
     let doc_lbl = if st.snap.doctor.ok {
         format!("doctor: OK ({})", st.snap.doctor.checked_projects)
     } else {
@@ -311,10 +330,25 @@ pub(super) fn render_frame<S: DrawSurface>(
     } else {
         COL_OK
     };
-    let right_x = (width - 330).max(300);
-    let dw = c.chip(right_x, 8, &doc_lbl, false, doc_col, HitAction::Overview);
+    let right_x = (width - 460).max(260);
+    let rw = c.chip(
+        right_x,
+        8,
+        "Reorganize",
+        true,
+        COL_WARN,
+        HitAction::Reorganize,
+    );
+    let dw = c.chip(
+        right_x + rw + 6,
+        8,
+        &doc_lbl,
+        false,
+        doc_col,
+        HitAction::Overview,
+    );
     let ov_w = c.chip(
-        right_x + dw + 6,
+        right_x + rw + dw + 12,
         8,
         "Overview",
         matches!(st.selection, Selection::None),
@@ -322,7 +356,7 @@ pub(super) fn render_frame<S: DrawSurface>(
         HitAction::Overview,
     );
     c.chip(
-        right_x + dw + ov_w + 12,
+        right_x + rw + dw + ov_w + 18,
         8,
         "Refresh",
         false,
@@ -330,12 +364,68 @@ pub(super) fn render_frame<S: DrawSurface>(
         HitAction::Refresh,
     );
 
-    // Storage Tier Bars row (y = 38..68)
+    // Row 2 (y = 36): Host switcher strip (local + discovered SSH hosts + Scan SSH)
+    let mut hx = 12;
+    hx += c.chip(
+        hx,
+        36,
+        "local",
+        st.active_host == "local",
+        COL_OK,
+        HitAction::SelectHost("local".to_string()),
+    ) + 5;
+    let scan_lbl = "Scan SSH";
+    let scan_w = (scan_lbl.len() as i32 * c.char_w()) + 16;
+    let scan_x = (width - scan_w - 12).max(200);
+    let mut rendered_hosts = 0usize;
+    for entry in &st.ssh_entries {
+        let probe = st.ssh_probes.get(&entry.alias);
+        let (accent, suffix) = match probe.map(|p| (p.state, p.lico_running)) {
+            Some((HostProbeState::DcueReady, true)) => (COL_OK, "[L]"),
+            Some((HostProbeState::DcueReady, false)) => (COL_OK, ""),
+            Some((HostProbeState::Unorganized, true)) => (COL_WARN, "[L]"),
+            Some((HostProbeState::Unorganized, false)) => (COL_WARN, "*"),
+            Some((HostProbeState::Unreachable, _)) => (COL_ERR, "!"),
+            _ => (COL_MUTED, ""),
+        };
+        let lbl = if suffix.is_empty() {
+            entry.alias.clone()
+        } else {
+            format!("{} {}", entry.alias, suffix)
+        };
+        let est_w = (lbl.len() as i32 * c.char_w()) + 20;
+        if hx + est_w > scan_x - 42 {
+            break;
+        }
+        hx += c.chip(
+            hx,
+            36,
+            &lbl,
+            st.active_host == entry.alias,
+            accent,
+            HitAction::SelectHost(entry.alias.clone()),
+        ) + 5;
+        rendered_hosts += 1;
+    }
+    let hidden_hosts = st.ssh_entries.len().saturating_sub(rendered_hosts);
+    if hidden_hosts > 0 && hx + 36 <= scan_x {
+        c.text(hx + 2, 51, &format!("+{hidden_hosts}"), COL_MUTED, false, 36);
+    }
+    c.chip(
+        scan_x.max(hx + 4),
+        36,
+        scan_lbl,
+        false,
+        COL_ACCENT,
+        HitAction::ScanSsh,
+    );
+
+    // Row 3 (y = 66..96): Storage Tier Bars row
     let tier_n = st.snap.tiers.len().max(1) as i32;
     let tier_w = ((width - 24 - (tier_n - 1) * 10) / tier_n).max(200);
     for (i, t) in st.snap.tiers.iter().enumerate() {
         let tx = 12 + (i as i32) * (tier_w + 10);
-        let ty = 38;
+        let ty = 66;
         c.fill_rect(tx, ty, tier_w, 30, COL_PANEL2);
         c.stroke_rect(tx, ty, tier_w, 30, COL_BORDER);
         let hdr = if let Some(ref err) = t.error {
@@ -367,12 +457,12 @@ pub(super) fn render_frame<S: DrawSurface>(
         }
     }
 
-    // Search box + Kind filter chips row (y = 78..104)
+    // Row 4 (y = 104..130): Search box + Kind filter chips row
     let search_w = 220;
-    c.fill_rect(12, 78, search_w, 24, COL_BG);
+    c.fill_rect(12, 104, search_w, 24, COL_BG);
     c.stroke_rect(
         12,
-        78,
+        104,
         search_w,
         24,
         if st.search_focused {
@@ -392,7 +482,7 @@ pub(super) fn render_frame<S: DrawSurface>(
     };
     c.text(
         18,
-        94,
+        120,
         search_txt,
         if st.search_query.is_empty() {
             COL_MUTED
@@ -402,13 +492,13 @@ pub(super) fn render_frame<S: DrawSurface>(
         false,
         search_w - 12,
     );
-    c.hit(12, 78, search_w, 24, HitAction::SearchBox);
+    c.hit(12, 104, search_w, 24, HitAction::SearchBox);
 
     let mut cx = 12 + search_w + 8;
     let all_lbl = format!("all({})", st.snap.counts.total);
     cx += c.chip(
         cx,
-        79,
+        105,
         &all_lbl,
         st.kind_filter.is_none(),
         COL_ACCENT,
@@ -431,7 +521,7 @@ pub(super) fn render_frame<S: DrawSurface>(
         }
         cx += c.chip(
             cx,
-            79,
+            105,
             &lbl,
             st.kind_filter == Some(k),
             kind_color(k),
@@ -642,7 +732,7 @@ pub(super) fn render_frame<S: DrawSurface>(
     c.fill_rect(0, fy, width, footer_h, COL_PANEL2);
     c.line(0, fy, width, fy, COL_BORDER);
     let hint = st.status_toast.as_deref().unwrap_or(
-        "Keys: Up/Down navigate | Enter/Right lazy-expand | Left collapse | / search | c copy path | r refresh | q quit",
+        "Keys: Up/Down navigate | Enter/Right expand | Left collapse | / search | o reorganize (dcue-worker) | c copy | r refresh | Esc quit",
     );
     c.text(10, fy + 16, hint, COL_MUTED, false, width - 20);
 }
@@ -657,6 +747,74 @@ fn render_right_pane<S: DrawSurface>(
 ) {
     match &st.selection {
         Selection::None => {
+            if st.snap.domains.is_empty() {
+                // Unorganized / first-time workstation OR remote SSH host without dcue setup yet
+                let probe = st.active_ssh_probe();
+                let mounts = probe
+                    .map(|p| p.mounts.as_slice())
+                    .unwrap_or(st.local_mounts.as_slice());
+                let card_h = (170 + mounts.len().min(8) as i32 * 22).max(200);
+                c.fill_rect(x, y, w, card_h, COL_PANEL);
+                c.stroke_rect(x, y, w, card_h, COL_WARN);
+                let hdr = if st.active_host == "local" {
+                    "UNORGANIZED LOCAL WORKSPACE (READY FOR dcue-worker)".to_string()
+                } else {
+                    format!(
+                        "SSH HOST: {} ({})",
+                        st.active_host,
+                        probe.map(|p| p.state.as_str()).unwrap_or("unprobed")
+                    )
+                };
+                c.text(x + 12, y + 24, &hdr, COL_WARN, true, w - 24);
+                let route_line = match probe {
+                    Some(p) if p.lico_running => format!(
+                        "Lico routing: remote Lico host running on {} (dcue-worker runs natively on {})",
+                        p.alias, p.alias
+                    ),
+                    Some(p) => format!(
+                        "Lico routing: local Lico session dcue-worker-{} over SSH",
+                        p.alias
+                    ),
+                    None => "Lico routing: local Lico session dcue-worker".to_string(),
+                };
+                c.text(x + 12, y + 48, &route_line, COL_ACCENT, false, w - 24);
+                if let Some(err) = probe.and_then(|p| p.error.as_deref()) {
+                    c.text(x + 12, y + 68, err, COL_ERR, false, w - 24);
+                } else {
+                    c.text(
+                        x + 12,
+                        y + 68,
+                        "Click Reorganize to launch dcue-worker: audits disks, shows dry-run plan .md, then executes after approval.",
+                        COL_MUTED,
+                        false,
+                        w - 24,
+                    );
+                }
+                c.chip(
+                    x + 12,
+                    y + 84,
+                    "Reorganize with dcue-worker (dry-run .md -> approve)",
+                    true,
+                    COL_WARN,
+                    HitAction::Reorganize,
+                );
+                c.text(x + 12, y + 128, "DETECTED DISK MOUNTS:", COL_INK, true, w - 24);
+                for (i, m) in mounts.iter().take(8).enumerate() {
+                    let mline = format!(
+                        "{}   {} / {} ({:.1}%, avail {})",
+                        m.mount_point, m.used_human, m.total_human, m.used_pct, m.avail_human
+                    );
+                    c.text(
+                        x + 16,
+                        y + 150 + (i as i32) * 22,
+                        &mline,
+                        COL_MUTED,
+                        false,
+                        w - 32,
+                    );
+                }
+                return;
+            }
             // Card 1: Domain x Kind stacked bar chart
             let card_h = (st.snap.domains.len() as i32 * 32 + 62).max(140);
             c.fill_rect(x, y, w, card_h, COL_PANEL);

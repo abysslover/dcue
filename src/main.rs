@@ -28,11 +28,19 @@ use dcue::commands::{
         RepoRemoveOptions, RepoScope, RepoShallowizeOptions, RepoStatus,
     },
     setup::{print_setup_report, run_setup, SetupOptions},
+    ssh::{
+        discover_ssh_hosts, print_ssh_hosts, print_ssh_probe, probe_ssh_host,
+        probe_ssh_hosts_parallel, SshHostEntry,
+    },
     status::{print_status_report, run_status, StatusTierFilter},
     sync::{print_sync_report, run_sync},
     tier::{print_tier_move_report, run_tier_move, TierMoveOptions},
     tree::{print_tree_snapshot, run_tree, TreeOptions},
     web::{run_web_server_blocking, write_static_html, WebServerOptions},
+    worker::{
+        dispatch_dcue_worker, inspect_worker_status, print_worker_dispatch, print_worker_status,
+        WorkerStartOptions,
+    },
 };
 use dcue::registry::RuntimeContext;
 use dcue::schema::{Domain, Sensitivity, Slot, Tier};
@@ -140,6 +148,12 @@ enum Commands {
     /// Start the interactive HTTP web visualization server (project tree, storage tiers, SVG topology, JSON API)
     #[command(visible_alias = "serve")]
     Web(WebArgs),
+
+    /// Discover and probe SSH hosts for remote dcue topology, disk mounts, and Lico host availability
+    Ssh(SshArgs),
+
+    /// Inspect or launch a dcue-worker Lico agent session to reorganize local or remote SSH disks (dry-run .md plan -> approval)
+    Worker(WorkerArgs),
 }
 
 #[derive(Args)]
@@ -647,6 +661,87 @@ struct WebArgs {
     open: bool,
 }
 
+#[derive(Args)]
+struct SshArgs {
+    #[command(subcommand)]
+    action: SshSubcommand,
+}
+
+#[derive(Subcommand)]
+enum SshSubcommand {
+    /// List SSH hosts discovered from ~/.ssh/config and policy.toml [remotes]
+    List {
+        /// Actively probe each SSH host for dcue topology, Lico host, and disk mounts
+        #[arg(long, default_value_t = false)]
+        probe: bool,
+
+        /// Output JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Probe a single SSH host for remote dcue setup, Lico host status, and mounts
+    Inspect {
+        /// SSH host alias from ~/.ssh/config
+        host: String,
+
+        /// Output JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct WorkerArgs {
+    #[command(subcommand)]
+    action: WorkerSubcommand,
+}
+
+#[derive(Subcommand)]
+enum WorkerSubcommand {
+    /// Inspect how dcue-worker routes (local Lico vs remote Lico on SSH) and whether a session already exists
+    Status {
+        /// Target host (`local` or SSH alias from ~/.ssh/config)
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Force routing through local Lico instead of a remote Lico host
+        #[arg(long, default_value_t = false)]
+        via_local: bool,
+
+        /// Output JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Launch or focus a dcue-worker Lico session to audit disks and propose a dry-run reorganize-plan.md
+    Start {
+        /// Target host (`local` or SSH alias from ~/.ssh/config)
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Optional focus root directory to reorganize
+        #[arg(long)]
+        root: Option<String>,
+
+        /// Explicit Lico provider (`agy`, `claude`, `codex`; auto-detected when omitted)
+        #[arg(long)]
+        provider: Option<String>,
+
+        /// Force routing through local Lico even when a remote Lico host is running on the SSH target
+        #[arg(long, default_value_t = false)]
+        via_local: bool,
+
+        /// Preview route, session name, and mission prompt without creating/sending to a Lico session
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Output JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -739,6 +834,104 @@ fn run() -> Result<ExitCode> {
         print_tree_snapshot(&snap, false, false)?;
         return Ok(ExitCode::SUCCESS);
     };
+
+    if let Commands::Ssh(args) = command {
+        let ctx_opt = RuntimeContext::load(
+            cli.registry.as_deref(),
+            cli.hot_root.as_deref(),
+            cli.warm_root.as_deref(),
+            cli.jobs,
+        )
+        .ok();
+        match args.action {
+            SshSubcommand::List { probe, json } => {
+                let entries = discover_ssh_hosts(ctx_opt.as_ref());
+                if probe {
+                    let jobs = cli.jobs.unwrap_or(4);
+                    let probes = probe_ssh_hosts_parallel(&entries, jobs);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&probes)?);
+                    } else {
+                        print_ssh_hosts(&entries, Some(&probes));
+                    }
+                } else if json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    print_ssh_hosts(&entries, None);
+                }
+            }
+            SshSubcommand::Inspect { host, json } => {
+                let entries = discover_ssh_hosts(ctx_opt.as_ref());
+                let entry = entries
+                    .into_iter()
+                    .find(|e| e.alias == host)
+                    .unwrap_or(SshHostEntry {
+                        alias: host,
+                        hostname: None,
+                        user: None,
+                        port: None,
+                        source: "explicit".to_string(),
+                    });
+                let probe = probe_ssh_host(&entry);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&probe)?);
+                } else {
+                    print_ssh_probe(&probe);
+                }
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Commands::Worker(args) = command {
+        let ctx_opt = RuntimeContext::load(
+            cli.registry.as_deref(),
+            cli.hot_root.as_deref(),
+            cli.warm_root.as_deref(),
+            cli.jobs,
+        )
+        .ok();
+        match args.action {
+            WorkerSubcommand::Status {
+                host,
+                via_local,
+                json,
+            } => {
+                let report = inspect_worker_status(ctx_opt.as_ref(), host.as_deref(), via_local)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print_worker_status(&report);
+                }
+            }
+            WorkerSubcommand::Start {
+                host,
+                root,
+                provider,
+                via_local,
+                dry_run,
+                json,
+            } => {
+                let report = dispatch_dcue_worker(
+                    ctx_opt.as_ref(),
+                    &WorkerStartOptions {
+                        host,
+                        root,
+                        provider,
+                        via_local,
+                        dry_run,
+                    },
+                    None,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print_worker_dispatch(&report);
+                }
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     if let Commands::Setup(args) = command {
         let report = run_setup(&SetupOptions {
@@ -1084,7 +1277,9 @@ fn run() -> Result<ExitCode> {
             print_catalog_query_result(&res, args.json, Some(&joined))?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Setup(_) => unreachable!("handled before RuntimeContext::load"),
+        Commands::Setup(_) | Commands::Ssh(_) | Commands::Worker(_) => {
+            unreachable!("handled before RuntimeContext::load")
+        }
         Commands::Tree(args) => {
             let snap = run_tree(
                 &ctx,

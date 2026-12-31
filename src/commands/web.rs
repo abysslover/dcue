@@ -1,7 +1,13 @@
-use crate::commands::tree::{list_dir_lazy, run_tree, TreeOptions, TreeSnapshot};
+use crate::commands::ssh::{
+    discover_ssh_hosts, list_remote_dir_lazy, probe_local_mounts, probe_ssh_host,
+    probe_ssh_hosts_parallel, RawMountInfo, SshHostEntry, SshHostProbe,
+};
+use crate::commands::tree::{list_dir_lazy, run_tree, LazyDirListing, TreeOptions, TreeSnapshot};
+use crate::commands::worker::{dispatch_dcue_worker, WorkerStartOptions};
 use crate::registry::RuntimeContext;
 use anyhow::{Context, Result};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +65,9 @@ impl RunningWebServer {
 struct SharedWebState {
     ctx: RuntimeContext,
     cached_snapshot: Mutex<TreeSnapshot>,
+    ssh_entries: Mutex<Vec<SshHostEntry>>,
+    ssh_probes: Mutex<HashMap<String, SshHostProbe>>,
+    local_mounts: Vec<RawMountInfo>,
 }
 
 /// Starts the embedded dcue visualization HTTP server in a background thread and returns its handle.
@@ -68,6 +77,12 @@ pub fn spawn_web_server(
     opts: &WebServerOptions,
 ) -> Result<RunningWebServer> {
     let initial = run_tree(&ctx, &TreeOptions::default())?;
+    let ssh_entries = discover_ssh_hosts(Some(&ctx));
+    let mut initial_probes = HashMap::new();
+    for entry in &ssh_entries {
+        initial_probes.insert(entry.alias.clone(), SshHostProbe::unprobed(entry));
+    }
+    let local_mounts = probe_local_mounts();
     let addr = format!("{}:{}", opts.bind_host, opts.port);
     let listener = TcpListener::bind(&addr)
         .with_context(|| format!("failed to bind dcue web server on {}", addr))?;
@@ -85,6 +100,9 @@ pub fn spawn_web_server(
     let state = Arc::new(SharedWebState {
         ctx,
         cached_snapshot: Mutex::new(initial),
+        ssh_entries: Mutex::new(ssh_entries),
+        ssh_probes: Mutex::new(initial_probes),
+        local_mounts,
     });
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
@@ -195,13 +213,21 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
         return Ok(());
     }
 
-    // Drain headers up to empty line (capped at 64 header lines for safety)
+    // Drain headers up to empty line (capped at 64 header lines for safety) and capture Content-Length
     let mut header_line = String::new();
+    let mut content_length: usize = 0;
     for _ in 0..64 {
         header_line.clear();
         let n = reader.read_line(&mut header_line)?;
         if n == 0 || header_line == "\r\n" || header_line == "\n" {
             break;
+        }
+        if let Some((k, v)) = header_line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = v.trim().parse::<usize>() {
+                    content_length = len.min(64 * 1024);
+                }
+            }
         }
     }
 
@@ -219,7 +245,25 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
     let method = parts[0];
     let target = parts[1];
 
-    if method != "GET" && method != "HEAD" {
+    if method != "GET" && method != "HEAD" && method != "POST" {
+        write_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "Allow: GET, HEAD, POST\r\n",
+            b"method not allowed\n",
+        )?;
+        return Ok(());
+    }
+
+    let mut req_body = Vec::new();
+    if method == "POST" && content_length > 0 {
+        req_body.resize(content_length, 0);
+        let _ = reader.read_exact(&mut req_body);
+    }
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if method == "POST" && path != "/api/v0/dcue/worker/start" {
         write_response(
             &mut stream,
             "405 Method Not Allowed",
@@ -229,8 +273,6 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
         )?;
         return Ok(());
     }
-
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let wants_refresh = query
         .split('&')
         .any(|kv| kv == "refresh=1" || kv == "refresh=true");
@@ -323,9 +365,184 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
                 &bytes,
             )?;
         }
+        "/api/v0/dcue/hosts" => {
+            let entries = state
+                .ssh_entries
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let probes_map = state
+                .ssh_probes
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let hosts: Vec<SshHostProbe> = entries
+                .iter()
+                .map(|e| {
+                    probes_map
+                        .get(&e.alias)
+                        .cloned()
+                        .unwrap_or_else(|| SshHostProbe::unprobed(e))
+                })
+                .collect();
+            let local_ready = state.ctx.registry_dir.join("policy.toml").is_file();
+            let payload = serde_json::json!({
+                "local": {
+                    "dcue_ready": local_ready,
+                    "mounts": state.local_mounts,
+                },
+                "hosts": hosts,
+            });
+            let bytes = if method == "HEAD" {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&payload)?
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                "",
+                &bytes,
+            )?;
+        }
+        "/api/v0/dcue/hosts/probe" => {
+            let host_param = query_param(query, "host")
+                .map(percent_decode)
+                .unwrap_or_default();
+            let entries = state
+                .ssh_entries
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if host_param.is_empty() || host_param == "all" {
+                let probes = probe_ssh_hosts_parallel(&entries, 4);
+                if let Ok(mut guard) = state.ssh_probes.lock() {
+                    for p in &probes {
+                        guard.insert(p.alias.clone(), p.clone());
+                    }
+                }
+                let bytes = if method == "HEAD" {
+                    Vec::new()
+                } else {
+                    serde_json::to_vec(&serde_json::json!({ "hosts": probes }))?
+                };
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    "",
+                    &bytes,
+                )?;
+            } else {
+                let entry = entries
+                    .into_iter()
+                    .find(|e| e.alias == host_param)
+                    .unwrap_or(SshHostEntry {
+                        alias: host_param.clone(),
+                        hostname: None,
+                        user: None,
+                        port: None,
+                        source: "explicit".to_string(),
+                    });
+                let probe = probe_ssh_host(&entry);
+                if let Ok(mut guard) = state.ssh_probes.lock() {
+                    guard.insert(probe.alias.clone(), probe.clone());
+                }
+                let bytes = if method == "HEAD" {
+                    Vec::new()
+                } else {
+                    serde_json::to_vec(&probe)?
+                };
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    "",
+                    &bytes,
+                )?;
+            }
+        }
+        "/api/v0/dcue/worker/start" => {
+            if method != "POST" {
+                write_response(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    "application/json; charset=utf-8",
+                    "Allow: POST\r\n",
+                    b"{\"error\":\"use POST\"}\n",
+                )?;
+                return Ok(());
+            }
+            let body_val: serde_json::Value =
+                serde_json::from_slice(&req_body).unwrap_or(serde_json::Value::Null);
+            let host = body_val
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let root = body_val
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let provider = body_val
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let via_local = body_val
+                .get("via_local")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dry_run = body_val
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let cached_probe = host.as_deref().and_then(|h| {
+                state
+                    .ssh_probes
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(h).cloned())
+            });
+            match dispatch_dcue_worker(
+                Some(&state.ctx),
+                &WorkerStartOptions {
+                    host,
+                    root,
+                    provider,
+                    via_local,
+                    dry_run,
+                },
+                cached_probe.as_ref(),
+            ) {
+                Ok(report) => {
+                    let bytes = serde_json::to_vec(&report)?;
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        "",
+                        &bytes,
+                    )?;
+                }
+                Err(e) => {
+                    let bytes = serde_json::to_vec(&serde_json::json!({ "error": e.to_string() }))?;
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json; charset=utf-8",
+                        "",
+                        &bytes,
+                    )?;
+                }
+            }
+        }
         "/api/v0/dcue/ls" => {
             let raw_path = query_param(query, "path").unwrap_or_default();
             let decoded = percent_decode(raw_path);
+            let host_param = query_param(query, "host")
+                .map(percent_decode)
+                .unwrap_or_default();
             if decoded.trim().is_empty() {
                 let body = b"{\"error\":\"missing path query parameter\"}";
                 write_response(
@@ -337,7 +554,27 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
                 )?;
                 return Ok(());
             }
-            match list_dir_lazy(&state.ctx, Path::new(&decoded)) {
+            let listing_res = if !host_param.is_empty() && host_param != "local" {
+                let remote_snap = state
+                    .ssh_probes
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&host_param).and_then(|p| p.snapshot.clone()));
+                match remote_snap {
+                    Some(snap) => list_remote_dir_lazy(&host_param, &snap, &decoded).map(|entries| {
+                        let total = entries.len();
+                        LazyDirListing {
+                            path: decoded.clone(),
+                            total,
+                            entries,
+                        }
+                    }),
+                    None => Err(anyhow::anyhow!("forbidden_path: remote host not probed or unconfigured")),
+                }
+            } else {
+                list_dir_lazy(&state.ctx, Path::new(&decoded))
+            };
+            match listing_res {
                 Ok(listing) => {
                     let bytes = if method == "HEAD" {
                         Vec::new()
@@ -964,11 +1201,14 @@ __DCUE_BOOTSTRAP__
         <span class="pill ok" id="meta-doctor" style="cursor:pointer">doctor: ok</span>
       </div>
       <div class="actions">
+        <button class="btn" id="btn-reorganize" style="border-color:var(--warn);color:var(--warn)">Reorganize</button>
+        <button class="btn" id="btn-scan-ssh">Scan SSH</button>
         <button class="btn" id="btn-overview">Overview</button>
         <button class="btn" id="btn-refresh">Refresh</button>
         <button class="btn" id="btn-theme">Light / Dark</button>
       </div>
     </div>
+    <div class="chips" id="host-strip"></div>
     <div class="tiers-strip" id="tiers-strip"></div>
     <div class="filter-row">
       <input class="search-box" id="search-input" type="search" placeholder="Search projects, paths, tags... (press /)" autocomplete="off">
@@ -1017,6 +1257,11 @@ __DCUE_BOOTSTRAP__
 
   const state = {
     snap: null,
+    localSnap: null,
+    activeHost: "local",
+    sshHosts: [],
+    localInfo: { dcue_ready: true, mounts: [] },
+    workerMessage: "",
     itemById: new Map(),
     kind: "all",
     domainFilter: null,
@@ -1071,16 +1316,139 @@ __DCUE_BOOTSTRAP__
     } catch (_) {}
   }
 
+  async function loadHosts() {
+    if ($("dcue-bootstrap")) return;
+    try {
+      const res = await fetch("/api/v0/dcue/hosts", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.localInfo = data.local || { dcue_ready: true, mounts: [] };
+      state.sshHosts = data.hosts || [];
+      renderHostStrip();
+    } catch (_) {}
+  }
+
+  function renderHostStrip() {
+    const strip = $("host-strip");
+    if (!strip) return;
+    const chips = [];
+    const localCls = state.activeHost === "local" ? "chip active" : "chip";
+    chips.push('<button class="' + localCls + '" data-host="local"><span class="dot" style="background:var(--ok)"></span>local</button>');
+    for (const h of state.sshHosts) {
+      const cls = state.activeHost === h.alias ? "chip active" : "chip";
+      const col = h.state === "dcue_ready" ? "var(--ok)" : h.state === "unorganized" ? "var(--warn)" : h.state === "unreachable" ? "var(--err)" : "var(--muted)";
+      const licoTag = h.lico_running ? " [Lico]" : "";
+      chips.push('<button class="' + cls + '" data-host="' + esc(h.alias) + '"><span class="dot" style="background:' + col + '"></span>' + esc(h.alias) + licoTag + '</button>');
+    }
+    strip.innerHTML = chips.join("");
+  }
+
+  async function selectHost(alias) {
+    state.activeHost = alias;
+    state.selectedId = null;
+    state.selectedFs = null;
+    state.expandedPaths.clear();
+    state.lazyCache.clear();
+    state.catsInitialized = false;
+    state.collapsedDomains.clear();
+    state.collapsedCats.clear();
+    renderHostStrip();
+    if (alias === "local") {
+      if (state.localSnap) applySnapshot(state.localSnap);
+      else await loadSnapshot(false);
+      return;
+    }
+    toast("Probing ssh:" + alias + "...");
+    try {
+      const res = await fetch("/api/v0/dcue/hosts/probe?host=" + encodeURIComponent(alias), { cache: "no-store" });
+      const probe = await res.json();
+      const idx = state.sshHosts.findIndex(x => x.alias === alias);
+      if (idx >= 0) state.sshHosts[idx] = probe; else state.sshHosts.push(probe);
+      renderHostStrip();
+      if (probe.snapshot) {
+        applySnapshot(probe.snapshot);
+      } else {
+        applySnapshot({
+          schema_version: 1,
+          version: state.localSnap ? state.localSnap.version : "0.0.0",
+          generated_at: probe.checked_at || "",
+          registry_dir: "ssh:" + alias + " (" + probe.state + ")",
+          catalog_source: probe.state,
+          warm_root: "",
+          hot_root: "",
+          tiers: [],
+          doctor: { ok: false, errors: probe.error ? 1 : 0, warnings: probe.state === "unorganized" ? 1 : 0, checked_roots: 0, checked_projects: 0, findings: [] },
+          counts: { total: 0, code: 0, workspace: 0, dataset: 0, model: 0, archive: 0, asset: 0, component: 0, repo: 0, runtime: 0, installer: 0 },
+          filtered_total: 0,
+          domains: [],
+          relations: []
+        });
+        renderRemoteUnorganized(probe);
+      }
+    } catch (err) {
+      toast("SSH probe failed: " + err.message);
+    }
+  }
+
+  function renderRemoteUnorganized(probe) {
+    const dp = $("detail-pane");
+    const routeText = probe.lico_running ? ("remote Lico host on " + probe.alias) : ("local Lico over SSH (" + probe.alias + ")");
+    const mountsHtml = (probe.mounts || []).map(m =>
+      '<div class="finding"><b>' + esc(m.mount_point) + '</b>  ' + esc(m.used_human) + ' / ' + esc(m.total_human) + ' (' + m.used_pct.toFixed(1) + '%, avail ' + esc(m.avail_human) + ')</div>'
+    ).join("") || '<div class="muted">No mounts reported.</div>';
+    dp.innerHTML =
+      '<div class="card">' +
+      '<h2>ssh:' + esc(probe.alias) + ' (' + esc(probe.state) + ')</h2>' +
+      '<p class="muted">dcue: ' + esc(probe.dcue_version || "not configured") + ' / Lico routing: <b>' + esc(routeText) + '</b></p>' +
+      (probe.error ? '<div class="finding err">' + esc(probe.error) + '</div>' : '') +
+      '<div style="margin:10px 0"><button class="btn" id="btn-reorganize-inline" style="border-color:var(--warn);color:var(--warn)">Reorganize with dcue-worker (dry-run .md plan -> approve)</button></div>' +
+      '<h3>Detected Disk Mounts</h3>' + mountsHtml +
+      (state.workerMessage ? '<div class="finding" style="margin-top:10px;border-left:3px solid var(--accent)">' + esc(state.workerMessage) + '</div>' : '') +
+      '</div>';
+  }
+
+  async function triggerReorganize() {
+    if ($("dcue-bootstrap")) {
+      toast("Run `dcue worker start` or `dcue --web` to launch dcue-worker.");
+      return;
+    }
+    const target = state.activeHost || "local";
+    toast("Launching dcue-worker for " + target + "...");
+    try {
+      const res = await fetch("/api/v0/dcue/worker/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host: target })
+      });
+      const data = await res.json();
+      state.workerMessage = data.message || data.error || "Done";
+      toast(state.workerMessage);
+      if (state.activeHost !== "local") {
+        const p = state.sshHosts.find(x => x.alias === state.activeHost);
+        if (p && !p.snapshot) renderRemoteUnorganized(p);
+      }
+    } catch (err) {
+      toast("Reorganize failed: " + err.message);
+    }
+  }
+
   async function loadSnapshot(refresh) {
     const boot = $("dcue-bootstrap");
     if (boot && !refresh) {
-      applySnapshot(JSON.parse(boot.textContent));
+      const data = JSON.parse(boot.textContent);
+      state.localSnap = data;
+      applySnapshot(data);
+      return;
+    }
+    if (state.activeHost !== "local") {
+      await selectHost(state.activeHost);
       return;
     }
     const url = refresh ? "/api/v0/dcue/tree?refresh=1" : "/api/v0/dcue/tree";
     const res = await fetch(url, { cache: "no-store" });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
+    state.localSnap = data;
     applySnapshot(data);
     if (refresh) toast("Refreshed live catalog");
   }
@@ -1089,6 +1457,9 @@ __DCUE_BOOTSTRAP__
     state.snap = snap;
     state.itemById.clear();
     for (const d of snap.domains) {
+      if (!state.catsInitialized) {
+        state.collapsedDomains.add(d.name);
+      }
       for (const c of d.categories) {
         if (!state.catsInitialized) {
           state.collapsedCats.add(d.name + "/" + c.name);
@@ -1144,7 +1515,8 @@ __DCUE_BOOTSTRAP__
       state.lazyLoading.add(dirPath);
       renderTree();
       try {
-        const res = await fetch("/api/v0/dcue/ls?path=" + encodeURIComponent(dirPath), { cache: "no-store" });
+        const hostQ = state.activeHost && state.activeHost !== "local" ? ("&host=" + encodeURIComponent(state.activeHost)) : "";
+        const res = await fetch("/api/v0/dcue/ls?path=" + encodeURIComponent(dirPath) + hostQ, { cache: "no-store" });
         const data = await res.json();
         if (!res.ok) {
           state.lazyCache.set(dirPath, { error: data.error || ("HTTP " + res.status) });
@@ -1618,8 +1990,29 @@ __DCUE_BOOTSTRAP__
       renderTree();
       renderDetail();
     }
+    if (e.target.id === "btn-reorganize-inline") {
+      triggerReorganize();
+    }
   });
 
+  $("host-strip").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-host]");
+    if (!btn) return;
+    selectHost(btn.dataset.host);
+  });
+  $("btn-reorganize").addEventListener("click", () => triggerReorganize());
+  $("btn-scan-ssh").addEventListener("click", async () => {
+    toast("Scanning SSH hosts...");
+    try {
+      const res = await fetch("/api/v0/dcue/hosts/probe?host=all", { cache: "no-store" });
+      const data = await res.json();
+      state.sshHosts = data.hosts || [];
+      renderHostStrip();
+      toast("Probed " + state.sshHosts.length + " SSH host(s)");
+    } catch (err) {
+      toast("SSH scan failed: " + err.message);
+    }
+  });
   $("btn-overview").addEventListener("click", () => { state.selectedFs = null; state.selectedId = null; renderTree(); renderDetail(); });
   $("meta-doctor").addEventListener("click", () => { state.selectedFs = null; state.selectedId = null; renderTree(); renderDetail(); });
   $("btn-refresh").addEventListener("click", () => loadSnapshot(true).catch(err => toast("Refresh failed: " + err.message)));
@@ -1635,6 +2028,7 @@ __DCUE_BOOTSTRAP__
   });
   $("btn-collapse-all").addEventListener("click", () => {
     for (const d of state.snap.domains) {
+      state.collapsedDomains.add(d.name);
       for (const c of d.categories) {
         state.collapsedCats.add(d.name + "/" + c.name);
       }
@@ -1671,6 +2065,7 @@ __DCUE_BOOTSTRAP__
   });
 
   initTheme();
+  loadHosts();
   loadSnapshot(false).catch(err => {
     $("tree-scroll").innerHTML = '<div class="finding err">Failed to load dcue tree snapshot: ' + esc(err.message) + '</div>';
   });

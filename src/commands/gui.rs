@@ -1,5 +1,13 @@
-use crate::commands::catalog::CatalogKind;
-use crate::commands::tree::{list_dir_lazy, run_tree, LazyChildEntry, TreeItemNode, TreeOptions, TreeSnapshot};
+use crate::commands::catalog::{CatalogCounts, CatalogKind};
+use crate::commands::ssh::{
+    discover_ssh_hosts, list_remote_dir_lazy, probe_local_mounts, probe_ssh_host,
+    probe_ssh_hosts_parallel, HostProbeState, RawMountInfo, SshHostEntry, SshHostProbe,
+};
+use crate::commands::tree::{
+    list_dir_lazy, run_tree, LazyChildEntry, TreeDoctorSummary, TreeItemNode, TreeOptions,
+    TreeSnapshot,
+};
+use crate::commands::worker::{dispatch_dcue_worker, WorkerStartOptions};
 use crate::registry::RuntimeContext;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -284,7 +292,12 @@ pub enum Selection {
 /// Pure-Rust state machine for the lazy-loading 3-pane tree GUI (shared & unit-testable headless).
 pub struct GuiState {
     pub ctx: RuntimeContext,
+    pub local_snap: TreeSnapshot,
     pub snap: TreeSnapshot,
+    pub active_host: String,
+    pub ssh_entries: Vec<SshHostEntry>,
+    pub ssh_probes: HashMap<String, SshHostProbe>,
+    pub local_mounts: Vec<RawMountInfo>,
     pub item_by_id: HashMap<String, TreeItemNode>,
     pub kind_filter: Option<CatalogKind>,
     pub domain_filter: Option<String>,
@@ -301,17 +314,61 @@ pub struct GuiState {
     pub status_toast: Option<String>,
 }
 
+fn placeholder_remote_snapshot(probe: &SshHostProbe, fallback_ver: &str) -> TreeSnapshot {
+    TreeSnapshot {
+        schema_version: 1,
+        version: probe
+            .dcue_version
+            .clone()
+            .unwrap_or_else(|| fallback_ver.to_string()),
+        generated_at: probe.checked_at.clone().unwrap_or_default(),
+        catalog_source: probe.state.as_str().to_string(),
+        warm_root: String::new(),
+        hot_root: String::new(),
+        registry_dir: format!("ssh:{} ({})", probe.alias, probe.state.as_str()),
+        tiers: Vec::new(),
+        doctor: TreeDoctorSummary {
+            ok: false,
+            errors: usize::from(probe.error.is_some()),
+            warnings: usize::from(probe.state == HostProbeState::Unorganized),
+            checked_roots: 0,
+            checked_projects: 0,
+            findings: Vec::new(),
+        },
+        counts: CatalogCounts::default(),
+        filtered_total: 0,
+        domains: Vec::new(),
+        relations: Vec::new(),
+    }
+}
+
 impl GuiState {
     pub fn new(ctx: RuntimeContext) -> Result<Self> {
         let snap = run_tree(&ctx, &TreeOptions::default())?;
+        let ssh_entries = discover_ssh_hosts(Some(&ctx));
+        let mut ssh_probes = HashMap::new();
+        for e in &ssh_entries {
+            ssh_probes.insert(e.alias.clone(), SshHostProbe::unprobed(e));
+        }
+        let local_mounts = if snap.tiers.is_empty() {
+            probe_local_mounts()
+        } else {
+            Vec::new()
+        };
         let mut st = Self {
             ctx,
+            local_snap: snap.clone(),
             snap,
+            active_host: "local".to_string(),
+            ssh_entries,
+            ssh_probes,
+            local_mounts,
             item_by_id: HashMap::new(),
             kind_filter: None,
             domain_filter: None,
             search_query: String::new(),
             search_focused: false,
+            // Start with all top-level domains collapsed for a clean overview
             expanded_domains: HashSet::new(),
             expanded_cats: HashSet::new(),
             expanded_paths: HashSet::new(),
@@ -322,18 +379,14 @@ impl GuiState {
             scroll_row: 0,
             status_toast: None,
         };
-        st.index_snapshot(true);
+        st.index_snapshot();
         st.rebuild_rows();
         Ok(st)
     }
 
-    fn index_snapshot(&mut self, init_domains: bool) {
+    fn index_snapshot(&mut self) {
         self.item_by_id.clear();
         for d in &self.snap.domains {
-            if init_domains {
-                // Domains open to reveal categories; categories stay lazily collapsed until clicked
-                self.expanded_domains.insert(d.name.clone());
-            }
             for c in &d.categories {
                 for it in &c.items {
                     self.item_by_id.insert(it.id.clone(), it.clone());
@@ -342,7 +395,167 @@ impl GuiState {
         }
     }
 
+    pub fn active_ssh_probe(&self) -> Option<&SshHostProbe> {
+        if self.active_host == "local" {
+            None
+        } else {
+            self.ssh_probes.get(&self.active_host)
+        }
+    }
+
+    pub fn select_host(&mut self, alias: &str) {
+        self.active_host = alias.to_string();
+        self.selection = Selection::None;
+        self.kind_filter = None;
+        self.domain_filter = None;
+        self.expanded_domains.clear();
+        self.expanded_cats.clear();
+        self.expanded_paths.clear();
+        self.lazy_cache.clear();
+        self.scroll_row = 0;
+        self.selected_row = 0;
+
+        if alias == "local" {
+            self.snap = self.local_snap.clone();
+            self.index_snapshot();
+            self.rebuild_rows();
+            self.status_toast = Some("Switched to local workspace".to_string());
+            return;
+        }
+
+        let needs_probe = self
+            .ssh_probes
+            .get(alias)
+            .is_none_or(|p| p.state == HostProbeState::Unprobed);
+        if needs_probe {
+            let entry = self
+                .ssh_entries
+                .iter()
+                .find(|e| e.alias == alias)
+                .cloned()
+                .unwrap_or(SshHostEntry {
+                    alias: alias.to_string(),
+                    hostname: None,
+                    user: None,
+                    port: None,
+                    source: "explicit".to_string(),
+                });
+            let probed = probe_ssh_host(&entry);
+            self.ssh_probes.insert(alias.to_string(), probed);
+        }
+
+        if let Some(probe) = self.ssh_probes.get(alias).cloned() {
+            if let Some(remote_snap) = probe.snapshot.clone() {
+                self.snap = remote_snap;
+                self.status_toast = Some(format!(
+                    "Loaded remote dcue tree from ssh:{} ({} items)",
+                    alias, self.snap.counts.total
+                ));
+            } else {
+                self.snap = placeholder_remote_snapshot(&probe, &self.local_snap.version);
+                self.status_toast = Some(format!(
+                    "ssh:{} is {} (click Reorganize to launch dcue-worker)",
+                    alias,
+                    probe.state.as_str()
+                ));
+            }
+        }
+        self.index_snapshot();
+        self.rebuild_rows();
+    }
+
+    pub fn scan_ssh(&mut self) {
+        if self.ssh_entries.is_empty() {
+            self.status_toast =
+                Some("No SSH hosts found in ~/.ssh/config or policy.toml".to_string());
+            return;
+        }
+        let probes = probe_ssh_hosts_parallel(&self.ssh_entries, 4);
+        let mut ready = 0usize;
+        let mut unorg = 0usize;
+        for p in probes {
+            match p.state {
+                HostProbeState::DcueReady => ready += 1,
+                HostProbeState::Unorganized => unorg += 1,
+                _ => {}
+            }
+            self.ssh_probes.insert(p.alias.clone(), p);
+        }
+        if self.active_host != "local" {
+            let host = self.active_host.clone();
+            if let Some(probe) = self.ssh_probes.get(&host).cloned() {
+                self.snap = probe
+                    .snapshot
+                    .clone()
+                    .unwrap_or_else(|| placeholder_remote_snapshot(&probe, &self.local_snap.version));
+                self.index_snapshot();
+                self.rebuild_rows();
+            }
+        }
+        self.status_toast = Some(format!(
+            "Scanned {} SSH host(s): {} dcue-ready, {} unorganized",
+            self.ssh_entries.len(),
+            ready,
+            unorg
+        ));
+    }
+
+    pub fn reorganize_active_host(&mut self) {
+        let host_opt = if self.active_host == "local" {
+            None
+        } else {
+            Some(self.active_host.clone())
+        };
+        let cached_probe = host_opt
+            .as_deref()
+            .and_then(|h| self.ssh_probes.get(h).cloned());
+        match dispatch_dcue_worker(
+            Some(&self.ctx),
+            &WorkerStartOptions {
+                host: host_opt,
+                root: None,
+                provider: None,
+                via_local: false,
+                dry_run: false,
+            },
+            cached_probe.as_ref(),
+        ) {
+            Ok(report) => {
+                self.status_toast = Some(report.message);
+            }
+            Err(e) => {
+                self.status_toast = Some(format!("Reorganize error: {}", e));
+            }
+        }
+    }
+
     pub fn refresh(&mut self) {
+        if self.active_host != "local" {
+            let host = self.active_host.clone();
+            let entry = self
+                .ssh_entries
+                .iter()
+                .find(|e| e.alias == host)
+                .cloned()
+                .unwrap_or(SshHostEntry {
+                    alias: host.clone(),
+                    hostname: None,
+                    user: None,
+                    port: None,
+                    source: "explicit".to_string(),
+                });
+            let probed = probe_ssh_host(&entry);
+            self.ssh_probes.insert(host.clone(), probed.clone());
+            self.snap = probed
+                .snapshot
+                .clone()
+                .unwrap_or_else(|| placeholder_remote_snapshot(&probed, &self.local_snap.version));
+            self.lazy_cache.clear();
+            self.index_snapshot();
+            self.rebuild_rows();
+            self.status_toast = Some(format!("Refreshed ssh:{} ({})", host, probed.state.as_str()));
+            return;
+        }
         match run_tree(
             &self.ctx,
             &TreeOptions {
@@ -351,9 +564,10 @@ impl GuiState {
             },
         ) {
             Ok(fresh) => {
+                self.local_snap = fresh.clone();
                 self.snap = fresh;
                 self.lazy_cache.clear();
-                self.index_snapshot(false);
+                self.index_snapshot();
                 self.rebuild_rows();
                 self.status_toast = Some("Refreshed live catalog".to_string());
             }
@@ -479,9 +693,14 @@ impl GuiState {
             self.expanded_paths.remove(dir_path);
         } else {
             if !self.lazy_cache.contains_key(dir_path) {
-                let res = list_dir_lazy(&self.ctx, Path::new(dir_path))
-                    .map(|l| l.entries)
-                    .map_err(|e| e.to_string());
+                let res = if self.active_host != "local" {
+                    list_remote_dir_lazy(&self.active_host, &self.snap, dir_path)
+                        .map_err(|e| e.to_string())
+                } else {
+                    list_dir_lazy(&self.ctx, Path::new(dir_path))
+                        .map(|l| l.entries)
+                        .map_err(|e| e.to_string())
+                };
                 self.lazy_cache.insert(dir_path.to_string(), res);
             }
             self.expanded_paths.insert(dir_path.to_string());

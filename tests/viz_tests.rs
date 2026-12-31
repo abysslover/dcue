@@ -433,9 +433,19 @@ fn lazy_dir_listing_and_gui_state_expand_on_demand_and_block_restricted_paths() 
     assert!(h_etc.starts_with("HTTP/1.1 403"), "{}", h_etc);
     srv.stop();
 
-    // 4. Native GUI state starts with categories collapsed and lazily expands project dirs on demand
+    // 4. Native GUI state starts with all top-level domains collapsed and lazily expands on demand
     let mut gui = GuiState::new(fx.ctx.clone()).unwrap();
-    assert!(gui.rows.iter().all(|r| !matches!(r, FlatRow::Item { .. })));
+    assert!(gui
+        .rows
+        .iter()
+        .all(|r| matches!(r, FlatRow::Domain { expanded: false, .. })));
+
+    let work_idx = gui
+        .rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::Domain { name, .. } if name == "work"))
+        .unwrap();
+    gui.activate_row(work_idx, true);
 
     let apps_idx = gui
         .rows
@@ -455,6 +465,177 @@ fn lazy_dir_listing_and_gui_state_expand_on_demand_and_block_restricted_paths() 
         .rows
         .iter()
         .any(|r| matches!(r, FlatRow::FsEntry { entry, .. } if entry.name == "src" && entry.is_dir)));
+}
+
+#[test]
+fn ssh_discovery_probe_parsing_and_worker_routing_work_for_local_and_remote_lico() {
+    use dcue::commands::ssh::{
+        parse_df_mounts, parse_probe_output, parse_ssh_config, valid_ssh_host, HostProbeState,
+    };
+    use dcue::commands::worker::{
+        build_worker_mission_prompt, parse_lico_accounts, parse_lico_sessions, pick_lico_provider,
+        resolve_worker_route, WorkerRoute,
+    };
+
+    // 1. SSH config parsing skips wildcards & git hosts, preserves concrete aliases
+    let cfg = r#"
+Host *
+    ServerAliveInterval 30
+
+Host github.com
+    User git
+
+Host gpu-box
+    HostName 10.0.0.42
+    User researcher
+    Port 2222
+
+Host storage-node
+    HostName 10.0.0.43
+"#;
+    let hosts = parse_ssh_config(cfg);
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(hosts[0].alias, "gpu-box");
+    assert_eq!(hosts[0].hostname.as_deref(), Some("10.0.0.42"));
+    assert_eq!(hosts[0].user.as_deref(), Some("researcher"));
+    assert_eq!(hosts[0].port, Some(2222));
+    assert_eq!(hosts[1].alias, "storage-node");
+    assert!(valid_ssh_host("gpu-box"));
+    assert!(!valid_ssh_host("-oProxyCommand=evil"));
+    assert!(!valid_ssh_host("host*"));
+
+    // 2. Unorganized remote host probe with running remote Lico host
+    let raw_unorg = "\
+HOME=/home/researcher
+LICO_INST=1
+LICO_RUN=1
+DF_BEGIN
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/nvme0n1p1 1000000000000 400000000000 600000000000 40% /mnt/work
+tmpfs 1000000000 1000 999999000 1% /run
+DF_END
+DIRS_BEGIN
+/mnt/work/raw-dump
+/mnt/work/old-projects
+DIRS_END
+";
+    let p_unorg = parse_probe_output(&hosts[0], raw_unorg);
+    assert_eq!(p_unorg.state, HostProbeState::Unorganized);
+    assert!(p_unorg.lico_installed && p_unorg.lico_running);
+    assert_eq!(p_unorg.mounts.len(), 1);
+    assert_eq!(p_unorg.mounts[0].mount_point, "/mnt/work");
+    assert_eq!(p_unorg.top_dirs.len(), 2);
+
+    // 3. Remote host with existing dcue setup produces DcueReady + parsed TreeSnapshot
+    let fx = VizFixture::new();
+    let sample_snap = run_tree(&fx.ctx, &TreeOptions::default()).unwrap();
+    let snap_json = serde_json::to_string(&sample_snap).unwrap();
+    let raw_ready = format!(
+        "HOME=/home/researcher\nDCUE_VER=dcue 0.0.9\nLICO_INST=0\nLICO_RUN=0\nDF_BEGIN\nDF_END\nTREE_BEGIN\n{snap_json}\nTREE_END\n"
+    );
+    let p_ready = parse_probe_output(&hosts[1], &raw_ready);
+    assert_eq!(p_ready.state, HostProbeState::DcueReady);
+    assert_eq!(p_ready.dcue_version.as_deref(), Some("dcue 0.0.9"));
+    assert!(p_ready.snapshot.is_some());
+
+    // 4. Worker routing: local -> LocalLicoForLocal, remote Lico -> RemoteLicoOnSsh, else LocalLicoForSsh
+    assert_eq!(
+        resolve_worker_route(None, false, false),
+        WorkerRoute::LocalLicoForLocal
+    );
+    assert_eq!(
+        resolve_worker_route(Some("local"), true, false),
+        WorkerRoute::LocalLicoForLocal
+    );
+    let r_remote = resolve_worker_route(Some("gpu-box"), true, false);
+    assert_eq!(
+        r_remote,
+        WorkerRoute::RemoteLicoOnSsh {
+            host: "gpu-box".to_string()
+        }
+    );
+    assert_eq!(r_remote.session_name(), "dcue-worker");
+
+    let r_via_local = resolve_worker_route(Some("gpu-box"), true, true);
+    assert_eq!(
+        r_via_local,
+        WorkerRoute::LocalLicoForSsh {
+            host: "gpu-box".to_string()
+        }
+    );
+    assert_eq!(r_via_local.session_name(), "dcue-worker-gpu-box");
+
+    // 5. Mission prompt enforces dry-run reorganize-plan.md + approval card + zero middle dots
+    let prompt = build_worker_mission_prompt(
+        &r_remote,
+        Some("/mnt/work"),
+        &p_unorg.mounts,
+        &p_unorg.top_dirs,
+        false,
+        None,
+    );
+    assert!(prompt.contains("reorganize-plan.md"));
+    assert!(prompt.contains("decision ask"));
+    assert!(prompt.contains("/mnt/work"));
+    assert!(!prompt.contains('\u{00b7}'));
+
+    // 6. Lico session & account JSON parsing
+    let sessions = parse_lico_sessions(
+        r#"{"sessions":[{"session":"s123456","name":"dcue-worker","state":"running","cwd":"/tmp"}]}"#,
+    );
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].name, "dcue-worker");
+
+    let accounts = parse_lico_accounts(
+        r#"{"accounts":[{"id":"a1","provider":"claude","default":true},{"id":"a2","provider":"codex","default":false,"ssh_host":"gpu-box"}]}"#,
+    );
+    assert_eq!(
+        pick_lico_provider(None, &accounts, Some("gpu-box")),
+        ("codex".to_string(), Some("a2".to_string()))
+    );
+    assert_eq!(
+        pick_lico_provider(None, &accounts, None),
+        ("claude".to_string(), Some("a1".to_string()))
+    );
+
+    // 7. parse_df_mounts skips pseudo filesystems
+    let mounts = parse_df_mounts(
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+         /dev/sda1 500000000000 100000000000 400000000000 20% /workspace\n\
+         squashfs 200000000 200000000 0 100% /snap/core\n",
+    );
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].mount_point, "/workspace");
+
+    // 8. Web API exposes /api/v0/dcue/hosts and POST /api/v0/dcue/worker/start (dry_run)
+    let srv = spawn_web_server(
+        fx.ctx.clone(),
+        &WebServerOptions {
+            bind_host: "127.0.0.1".to_string(),
+            port: 0,
+            open_browser: false,
+        },
+    )
+    .unwrap();
+    let (h_hosts, b_hosts) = http_request(srv.port, "GET", "/api/v0/dcue/hosts");
+    assert!(h_hosts.starts_with("HTTP/1.1 200 OK"), "{}", h_hosts);
+    assert!(b_hosts.contains("\"local\""));
+
+    let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    let payload = r#"{"host":"local","dry_run":true}"#;
+    let req = format!(
+        "POST /api/v0/dcue/worker/start HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        srv.port,
+        payload.len(),
+        payload
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw_post = String::new();
+    stream.read_to_string(&mut raw_post).unwrap();
+    assert!(raw_post.starts_with("HTTP/1.1 200 OK"), "{}", raw_post);
+    assert!(raw_post.contains("\"dry_run\":true"));
+    assert!(raw_post.contains("reorganize-plan.md"));
+    srv.stop();
 }
 
 #[test]
