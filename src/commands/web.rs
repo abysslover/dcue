@@ -1,6 +1,6 @@
 use crate::commands::tree::{list_dir_lazy, run_tree, TreeOptions, TreeSnapshot};
 use crate::registry::RuntimeContext;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -164,7 +164,7 @@ fn try_open_browser(url: &str) -> Result<()> {
                 return Ok(());
             }
         }
-        bail!("no desktop browser opener available")
+        anyhow::bail!("no desktop browser opener available")
     }
     #[cfg(target_os = "macos")]
     {
@@ -181,7 +181,7 @@ fn try_open_browser(url: &str) -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = url;
-        bail!("no desktop browser opener available")
+        anyhow::bail!("no desktop browser opener available")
     }
 }
 
