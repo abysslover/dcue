@@ -15,7 +15,7 @@ use dcue::commands::{
     },
     doctor::{print_doctor_report, run_doctor},
     gc::{print_gc_report, run_gc, GcMode, GcOptions},
-    gui::{has_gui_display, run_native_gui, spawn_detached_gui},
+    gui::{focus_existing_gui_if_running, has_gui_display, run_native_gui, spawn_detached_gui},
     init::{print_init_report, run_init, InitOptions},
     path::resolve_project_path,
     repo::{
@@ -699,6 +699,13 @@ fn run() -> Result<ExitCode> {
         }
 
         if has_gui_display() {
+            if let Some(existing) = focus_existing_gui_if_running() {
+                println!(
+                    "dcue: native GUI already running (pid {}); focused existing window. Run `dcue -h` for CLI commands.",
+                    existing.pid
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let raw_args: Vec<String> = std::env::args().skip(1).collect();
             let mut child = spawn_detached_gui(&raw_args)?;
             let pid = child.id();

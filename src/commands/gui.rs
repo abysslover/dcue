@@ -1,7 +1,7 @@
 use crate::commands::catalog::CatalogKind;
 use crate::commands::tree::{list_dir_lazy, run_tree, LazyChildEntry, TreeItemNode, TreeOptions, TreeSnapshot};
 use crate::registry::RuntimeContext;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::Path;
@@ -50,6 +50,163 @@ pub fn has_gui_display() -> bool {
 #[cfg(windows)]
 pub fn has_gui_display() -> bool {
     true
+}
+
+/// Active display monitor geometry in virtual desktop coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub primary: bool,
+}
+
+impl MonitorRect {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x
+            && px < self.x.saturating_add(self.w)
+            && py >= self.y
+            && py < self.y.saturating_add(self.h)
+    }
+
+    pub fn area(&self) -> i64 {
+        (self.w.max(0) as i64) * (self.h.max(0) as i64)
+    }
+
+    pub fn dist2_to(&self, px: i32, py: i32) -> i64 {
+        let clamped_x = px.clamp(self.x, self.x.saturating_add(self.w.saturating_sub(1)));
+        let clamped_y = py.clamp(self.y, self.y.saturating_add(self.h.saturating_sub(1)));
+        let dx = (px as i64) - (clamped_x as i64);
+        let dy = (py as i64) - (clamped_y as i64);
+        dx * dx + dy * dy
+    }
+}
+
+/// Parse `"<x>,<y>"` caller window center coordinates (e.g. from `DCUE_CALLER_XY`).
+pub fn parse_caller_xy(raw: &str) -> Option<(i32, i32)> {
+    let (xs, ys) = raw.trim().split_once(',')?;
+    let x = xs.trim().parse::<i32>().ok()?;
+    let y = ys.trim().parse::<i32>().ok()?;
+    Some((x, y))
+}
+
+/// Read `DCUE_CALLER_XY="<x>,<y>"` from the environment if set and valid.
+pub fn caller_xy_from_env() -> Option<(i32, i32)> {
+    env::var("DCUE_CALLER_XY")
+        .ok()
+        .and_then(|s| parse_caller_xy(&s))
+}
+
+/// Choose which monitor `dcue` should open maximized on:
+/// - 0 monitors -> `None` (caller falls back to screen dimensions).
+/// - 1 monitor  -> that single monitor.
+/// - 2+ monitors -> a monitor other than the one containing `caller_xy` so launching `dcue`
+///   from a caller window (such as Lico) opens on the opposite monitor. Among remaining
+///   monitors, prefers the primary monitor, then largest area, then earliest index.
+pub fn select_target_monitor(
+    monitors: &[MonitorRect],
+    caller_xy: Option<(i32, i32)>,
+) -> Option<MonitorRect> {
+    if monitors.is_empty() {
+        return None;
+    }
+    if monitors.len() == 1 {
+        return Some(monitors[0]);
+    }
+    let caller_idx = match caller_xy {
+        Some((cx, cy)) => monitors
+            .iter()
+            .position(|m| m.contains(cx, cy))
+            .unwrap_or_else(|| {
+                monitors
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, m)| m.dist2_to(cx, cy))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            }),
+        None => monitors.iter().position(|m| m.primary).unwrap_or(0),
+    };
+    monitors
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != caller_idx)
+        .max_by(|(ia, a), (ib, b)| {
+            a.primary
+                .cmp(&b.primary)
+                .then_with(|| a.area().cmp(&b.area()))
+                .then_with(|| ib.cmp(ia))
+        })
+        .map(|(_, m)| *m)
+}
+
+pub fn compute_initial_window_size(screen_w: i32, screen_h: i32) -> (i32, i32) {
+    let sw = if screen_w > 0 { screen_w } else { 1920 };
+    let sh = if screen_h > 0 { screen_h } else { 1080 };
+    let w = sw.saturating_sub(64).clamp(760, 1760);
+    let h = sh.saturating_sub(88).clamp(480, 1020);
+    (w, h)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingGuiInstance {
+    pub pid: u32,
+    pub win: u64,
+}
+
+pub fn sanitize_display_tag(display: &str) -> String {
+    let trimmed = display.trim();
+    if trimmed.is_empty() {
+        return "default".to_string();
+    }
+    // Normalize `:0.0` -> `:0` so both share one lock per X11 display
+    let normalized = trimmed.strip_suffix(".0").unwrap_or(trimmed);
+    let mut out = String::with_capacity(normalized.len() + 1);
+    for ch in normalized.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_');
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        format!("d{out}")
+    }
+}
+
+pub fn parse_lock_metadata(text: &str) -> ExistingGuiInstance {
+    let mut pid = 0u32;
+    let mut win = 0u64;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            if let Ok(parsed) = v.trim().parse::<u32>() {
+                pid = parsed;
+            }
+        } else if let Some(v) = line.strip_prefix("win=") {
+            if let Ok(parsed) = v.trim().parse::<u64>() {
+                win = parsed;
+            }
+        }
+    }
+    ExistingGuiInstance { pid, win }
+}
+
+#[cfg(unix)]
+pub use x11::{
+    focus_existing_gui_if_running, gui_lock_path, probe_existing_gui_at, GuiInstanceLock,
+    GuiLockAcquire,
+};
+
+#[cfg(windows)]
+pub use win32::focus_existing_gui_if_running;
+
+#[cfg(not(any(unix, windows)))]
+pub fn focus_existing_gui_if_running() -> Option<ExistingGuiInstance> {
+    None
 }
 
 /// Spawns the current executable detached in foreground-GUI child mode (`--gui-fg`),
@@ -505,26 +662,61 @@ fn copy_to_clipboard(text: &str) -> bool {
     false
 }
 
+#[cfg(windows)]
+fn copy_to_clipboard(text: &str) -> bool {
+    win32::copy_clipboard_win32(text)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn copy_to_clipboard(_text: &str) -> bool {
+    false
+}
+
 /// Launches the native desktop GUI (blocking in the calling process).
 #[cfg(unix)]
 pub fn run_native_gui(ctx: RuntimeContext) -> Result<()> {
     x11::run_native_x11_gui(ctx)
 }
 
-#[cfg(not(unix))]
-pub fn run_native_gui(_ctx: RuntimeContext) -> Result<()> {
-    bail!("native GUI window is currently implemented for X11/Unix; use `dcue tree` or `dcue --web`")
+#[cfg(windows)]
+pub fn run_native_gui(ctx: RuntimeContext) -> Result<()> {
+    win32::run_native_win_gui(ctx)
 }
+
+#[cfg(not(any(unix, windows)))]
+pub fn run_native_gui(_ctx: RuntimeContext) -> Result<()> {
+    anyhow::bail!("native GUI window is currently implemented for X11/Unix and Windows; use `dcue tree` or `dcue --web`")
+}
+
+#[path = "gui_ui.rs"]
+mod ui;
+
+#[cfg(windows)]
+#[path = "gui_win.rs"]
+mod win32;
 
 #[cfg(unix)]
 mod x11 {
+    use super::ui::{self, GuiKey, HitBox, COL_BG, COL_BORDER};
     use super::*;
+    use anyhow::bail;
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Duration;
 
     const RTLD_LAZY: c_int = 1;
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    const LOCK_UN: c_int = 8;
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+
     const KEY_PRESS: c_int = 2;
     const BUTTON_PRESS: c_int = 4;
     const EXPOSE: c_int = 12;
@@ -535,6 +727,19 @@ mod x11 {
     const BUTTON_PRESS_MASK: c_long = 1 << 2;
     const EXPOSURE_MASK: c_long = 1 << 15;
     const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+    const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+    const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+
+    const XA_ATOM: Atom = 4;
+    const XA_CARDINAL: Atom = 6;
+    const XA_STRING: Atom = 31;
+    const XA_WM_NORMAL_HINTS: Atom = 40;
+    const XA_WM_SIZE_HINTS: Atom = 41;
+    const NET_WM_STATE_ADD: c_long = 1;
+    const US_POSITION: c_long = 1 << 0;
+    const P_POSITION: c_long = 1 << 2;
+    const P_SIZE: c_long = 1 << 3;
+    const P_MIN_SIZE: c_long = 1 << 4;
 
     const XK_BACKSPACE: c_ulong = 0xff08;
     const XK_RETURN: c_ulong = 0xff0d;
@@ -568,7 +773,184 @@ mod x11 {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn dlclose(handle: *mut c_void) -> c_int;
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+        fn geteuid() -> c_uint;
+        fn signal(signum: c_int, handler: usize) -> usize;
     }
+
+    static GUI_STOP_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_gui_stop_signal(_sig: c_int) {
+        GUI_STOP_SIGNALED.store(true, Ordering::Relaxed);
+    }
+
+    struct SignalStopGuard {
+        prev_term: usize,
+        prev_int: usize,
+    }
+
+    impl SignalStopGuard {
+        fn install() -> Self {
+            GUI_STOP_SIGNALED.store(false, Ordering::Relaxed);
+            let handler = handle_gui_stop_signal as *const () as usize;
+            let prev_term = unsafe { signal(SIGTERM, handler) };
+            let prev_int = unsafe { signal(SIGINT, handler) };
+            Self {
+                prev_term,
+                prev_int,
+            }
+        }
+    }
+
+    impl Drop for SignalStopGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = signal(SIGTERM, self.prev_term);
+                let _ = signal(SIGINT, self.prev_int);
+            }
+        }
+    }
+
+    pub enum GuiLockAcquire {
+        Acquired(GuiInstanceLock),
+        AlreadyRunning(ExistingGuiInstance),
+    }
+
+    pub struct GuiInstanceLock {
+        file: File,
+    }
+
+    impl GuiInstanceLock {
+        pub fn try_acquire() -> std::result::Result<GuiLockAcquire, String> {
+            Self::try_acquire_at(&gui_lock_path())
+        }
+
+        pub fn try_acquire_at(path: &Path) -> std::result::Result<GuiLockAcquire, String> {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|e| format!("failed to open GUI lock {}: {e}", path.display()))?;
+
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc == 0 {
+                let mut guard = Self { file };
+                guard.write_metadata(std::process::id(), 0);
+                return Ok(GuiLockAcquire::Acquired(guard));
+            }
+
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                let existing = read_lock_metadata_with_retry(&mut file);
+                return Ok(GuiLockAcquire::AlreadyRunning(existing));
+            }
+            Err(format!("flock failed on {}: {err}", path.display()))
+        }
+
+        pub fn record_window(&mut self, win: u64) {
+            self.write_metadata(std::process::id(), win);
+        }
+
+        fn write_metadata(&mut self, pid: u32, win: u64) {
+            let _ = self.file.set_len(0);
+            let _ = self.file.seek(SeekFrom::Start(0));
+            let _ = write!(self.file, "pid={pid}\nwin={win}\n");
+            let _ = self.file.flush();
+        }
+    }
+
+    impl Drop for GuiInstanceLock {
+        fn drop(&mut self) {
+            let _ = self.file.set_len(0);
+            let _ = self.file.flush();
+            unsafe {
+                let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+            }
+        }
+    }
+
+    pub fn gui_lock_path() -> PathBuf {
+        if let Ok(custom) = env::var("DCUE_GUI_LOCK_PATH") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        let base_dir = env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(env::temp_dir);
+        let display = env::var("DISPLAY").unwrap_or_default();
+        let tag = sanitize_display_tag(&display);
+        let uid = unsafe { geteuid() };
+        base_dir.join(format!("dcue-gui-{uid}-{tag}.lock"))
+    }
+
+    fn read_lock_metadata_with_retry(file: &mut File) -> ExistingGuiInstance {
+        let mut latest = ExistingGuiInstance { pid: 0, win: 0 };
+        for attempt in 0..5 {
+            let mut buf = String::new();
+            let _ = file.seek(SeekFrom::Start(0));
+            if file.read_to_string(&mut buf).is_ok() {
+                latest = parse_lock_metadata(&buf);
+                if latest.win != 0 {
+                    break;
+                }
+            }
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        latest
+    }
+
+    pub fn probe_existing_gui_at(path: &Path) -> Option<ExistingGuiInstance> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            unsafe {
+                let _ = flock(file.as_raw_fd(), LOCK_UN);
+            }
+            return None;
+        }
+        if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+            return Some(read_lock_metadata_with_retry(&mut file));
+        }
+        None
+    }
+
+    pub fn focus_existing_gui_if_running() -> Option<ExistingGuiInstance> {
+        let existing = probe_existing_gui_at(&gui_lock_path())?;
+        if existing.win != 0 {
+            focus_x11_window(existing.win as Window);
+        }
+        Some(existing)
+    }
+
+    #[repr(C)]
+    struct XrrMonitorInfo {
+        name: Atom,
+        primary: c_int,
+        automatic: c_int,
+        noutput: c_int,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        mwidth: c_int,
+        mheight: c_int,
+        outputs: *mut c_ulong,
+    }
+
+    type FnXrrGetMonitors =
+        unsafe extern "C" fn(*mut Display, Window, c_int, *mut c_int) -> *mut XrrMonitorInfo;
+    type FnXrrFreeMonitors = unsafe extern "C" fn(*mut XrrMonitorInfo);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -658,6 +1040,8 @@ mod x11 {
     type FnXRootWindow = unsafe extern "C" fn(*mut Display, c_int) -> Window;
     type FnXDefaultDepth = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
     type FnXDefaultVisual = unsafe extern "C" fn(*mut Display, c_int) -> *mut Visual;
+    type FnXDisplayWidth = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
+    type FnXDisplayHeight = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
     type FnXCreateSimpleWindow = unsafe extern "C" fn(
         *mut Display,
         Window,
@@ -673,6 +1057,34 @@ mod x11 {
     type FnXStoreName = unsafe extern "C" fn(*mut Display, Window, *const c_char) -> c_int;
     type FnXSelectInput = unsafe extern "C" fn(*mut Display, Window, c_long) -> c_int;
     type FnXMapWindow = unsafe extern "C" fn(*mut Display, Window) -> c_int;
+    type FnXMapRaised = unsafe extern "C" fn(*mut Display, Window) -> c_int;
+    type FnXMoveWindow = unsafe extern "C" fn(*mut Display, Window, c_int, c_int) -> c_int;
+    type FnXQueryPointer = unsafe extern "C" fn(
+        *mut Display,
+        Window,
+        *mut Window,
+        *mut Window,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+    ) -> c_int;
+    type FnXSendEvent =
+        unsafe extern "C" fn(*mut Display, Window, c_int, c_long, *mut XEvent) -> c_int;
+    type FnXSync = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
+    type FnXErrorHandler = unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int;
+    type FnXSetErrorHandler = unsafe extern "C" fn(Option<FnXErrorHandler>) -> Option<FnXErrorHandler>;
+    type FnXChangeProperty = unsafe extern "C" fn(
+        *mut Display,
+        Window,
+        Atom,
+        Atom,
+        c_int,
+        c_int,
+        *const u8,
+        c_int,
+    ) -> c_int;
     type FnXFlush = unsafe extern "C" fn(*mut Display) -> c_int;
     type FnXPending = unsafe extern "C" fn(*mut Display) -> c_int;
     type FnXNextEvent = unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int;
@@ -928,17 +1340,29 @@ mod x11 {
 
     struct X11Lib {
         handle: *mut c_void,
+        xrandr_handle: *mut c_void,
+        xrr_get_monitors: Option<FnXrrGetMonitors>,
+        xrr_free_monitors: Option<FnXrrFreeMonitors>,
         open_display: FnXOpenDisplay,
         close_display: FnXCloseDisplay,
         default_screen: FnXDefaultScreen,
         root_window: FnXRootWindow,
         default_depth: FnXDefaultDepth,
         default_visual: FnXDefaultVisual,
+        display_width: Option<FnXDisplayWidth>,
+        display_height: Option<FnXDisplayHeight>,
         create_simple_window: FnXCreateSimpleWindow,
         destroy_window: FnXDestroyWindow,
         store_name: FnXStoreName,
         select_input: FnXSelectInput,
         map_window: FnXMapWindow,
+        map_raised: Option<FnXMapRaised>,
+        move_window: Option<FnXMoveWindow>,
+        query_pointer: Option<FnXQueryPointer>,
+        send_event: Option<FnXSendEvent>,
+        sync: Option<FnXSync>,
+        set_error_handler: Option<FnXSetErrorHandler>,
+        change_property: Option<FnXChangeProperty>,
         flush: FnXFlush,
         pending: FnXPending,
         next_event: FnXNextEvent,
@@ -962,6 +1386,11 @@ mod x11 {
 
     impl Drop for X11Lib {
         fn drop(&mut self) {
+            if !self.xrandr_handle.is_null() {
+                unsafe {
+                    let _ = dlclose(self.xrandr_handle);
+                }
+            }
             if !self.handle.is_null() {
                 unsafe {
                     let _ = dlclose(self.handle);
@@ -991,20 +1420,49 @@ mod x11 {
             if handle.is_null() {
                 return None;
             }
+            let mut xrandr_handle = ptr::null_mut();
+            for lib in [b"libXrandr.so.2\0".as_slice(), b"libXrandr.so\0".as_slice()] {
+                xrandr_handle = unsafe { dlopen(lib.as_ptr() as *const c_char, RTLD_LAZY) };
+                if !xrandr_handle.is_null() {
+                    break;
+                }
+            }
+            let (xrr_get_monitors, xrr_free_monitors) = if !xrandr_handle.is_null() {
+                unsafe {
+                    (
+                        sym(xrandr_handle, b"XRRGetMonitors\0"),
+                        sym(xrandr_handle, b"XRRFreeMonitors\0"),
+                    )
+                }
+            } else {
+                (None, None)
+            };
             unsafe {
                 Some(Self {
                     handle,
+                    xrandr_handle,
+                    xrr_get_monitors,
+                    xrr_free_monitors,
                     open_display: sym(handle, b"XOpenDisplay\0")?,
                     close_display: sym(handle, b"XCloseDisplay\0")?,
                     default_screen: sym(handle, b"XDefaultScreen\0")?,
                     root_window: sym(handle, b"XRootWindow\0")?,
                     default_depth: sym(handle, b"XDefaultDepth\0")?,
                     default_visual: sym(handle, b"XDefaultVisual\0")?,
+                    display_width: sym(handle, b"XDisplayWidth\0"),
+                    display_height: sym(handle, b"XDisplayHeight\0"),
                     create_simple_window: sym(handle, b"XCreateSimpleWindow\0")?,
                     destroy_window: sym(handle, b"XDestroyWindow\0")?,
                     store_name: sym(handle, b"XStoreName\0")?,
                     select_input: sym(handle, b"XSelectInput\0")?,
                     map_window: sym(handle, b"XMapWindow\0")?,
+                    map_raised: sym(handle, b"XMapRaised\0"),
+                    move_window: sym(handle, b"XMoveWindow\0"),
+                    query_pointer: sym(handle, b"XQueryPointer\0"),
+                    send_event: sym(handle, b"XSendEvent\0"),
+                    sync: sym(handle, b"XSync\0"),
+                    set_error_handler: sym(handle, b"XSetErrorHandler\0"),
+                    change_property: sym(handle, b"XChangeProperty\0"),
                     flush: sym(handle, b"XFlush\0")?,
                     pending: sym(handle, b"XPending\0")?,
                     next_event: sym(handle, b"XNextEvent\0")?,
@@ -1029,66 +1487,96 @@ mod x11 {
         }
     }
 
-    // Palette matching dcue web dashboard (dark theme)
-    const COL_BG: u32 = 0x0c1118;
-    const COL_PANEL: u32 = 0x131a23;
-    const COL_PANEL2: u32 = 0x19222f;
-    const COL_SEL: u32 = 0x1f334d;
-    const COL_BORDER: u32 = 0x263244;
-    const COL_INK: u32 = 0xe6edf5;
-    const COL_MUTED: u32 = 0x8c9db4;
-    const COL_ACCENT: u32 = 0x58a6ff;
-    const COL_OK: u32 = 0x3fb950;
-    const COL_WARN: u32 = 0xe3b341;
-    const COL_ERR: u32 = 0xf85149;
-    const COL_HOT: u32 = 0xff9f43;
-    const COL_WARM: u32 = 0x54a0ff;
-    const COL_LOCK: u32 = 0xd28eff;
-    const COL_REPO: u32 = 0xa371f7;
-    const COL_COMP: u32 = 0x2dd4bf;
+    fn query_xrandr_monitors(x11: &X11Lib, dpy: *mut Display, root: Window) -> Vec<MonitorRect> {
+        let mut out = Vec::new();
+        let (Some(get_mons), Some(free_mons)) = (x11.xrr_get_monitors, x11.xrr_free_monitors)
+        else {
+            return out;
+        };
+        unsafe {
+            let mut count: c_int = 0;
+            let ptr = get_mons(dpy, root, 1, &mut count);
+            if !ptr.is_null() && count > 0 {
+                let slice = std::slice::from_raw_parts(ptr, count as usize);
+                for m in slice {
+                    if m.width > 0 && m.height > 0 {
+                        out.push(MonitorRect {
+                            x: m.x,
+                            y: m.y,
+                            w: m.width,
+                            h: m.height,
+                            primary: m.primary != 0,
+                        });
+                    }
+                }
+                free_mons(ptr);
+            }
+        }
+        out
+    }
 
-    fn kind_color(k: CatalogKind) -> u32 {
-        match k {
-            CatalogKind::Code => 0x58a6ff,
-            CatalogKind::Workspace => 0xff9f43,
-            CatalogKind::Dataset => 0x3fb950,
-            CatalogKind::Model => 0xf778ba,
-            CatalogKind::Archive => 0x8b949e,
-            CatalogKind::Asset => 0xe3b341,
-            CatalogKind::Component => 0x2dd4bf,
-            CatalogKind::Repo => 0xa371f7,
-            CatalogKind::Runtime => 0x79c0ff,
-            CatalogKind::Installer => 0xffa657,
+    unsafe extern "C" fn ignore_x11_error(_dpy: *mut Display, _ev: *mut c_void) -> c_int {
+        0
+    }
+
+    fn focus_x11_window(win: Window) {
+        if win == 0 || !has_gui_display() {
+            return;
+        }
+        let Some(x11) = X11Lib::open() else {
+            return;
+        };
+        let dpy = unsafe { (x11.open_display)(ptr::null()) };
+        if dpy.is_null() {
+            return;
+        }
+        unsafe {
+            let prev_handler = x11
+                .set_error_handler
+                .map(|set_err| set_err(Some(ignore_x11_error)));
+            let screen = (x11.default_screen)(dpy);
+            let root = (x11.root_window)(dpy, screen);
+            if let Some(map_raised) = x11.map_raised {
+                let _ = map_raised(dpy, win);
+            } else {
+                let _ = (x11.map_window)(dpy, win);
+            }
+            if let Some(send_event) = x11.send_event {
+                let net_active = (x11.intern_atom)(dpy, c"_NET_ACTIVE_WINDOW".as_ptr(), 0);
+                if net_active != 0 {
+                    let mut ev = XEvent { pad: [0; 24] };
+                    ev.xclient = XClientMessageEvent {
+                        r#type: CLIENT_MESSAGE,
+                        serial: 0,
+                        send_event: 1,
+                        display: dpy,
+                        window: win,
+                        message_type: net_active,
+                        format: 32,
+                        data: [2, 0, 0, 0, 0],
+                    };
+                    let _ = send_event(
+                        dpy,
+                        root,
+                        0,
+                        SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                        &mut ev,
+                    );
+                }
+            }
+            if let Some(sync) = x11.sync {
+                let _ = sync(dpy, 0);
+            } else {
+                let _ = (x11.flush)(dpy);
+            }
+            if let (Some(set_err), Some(prev)) = (x11.set_error_handler, prev_handler) {
+                let _ = set_err(prev);
+            }
+            let _ = (x11.close_display)(dpy);
         }
     }
 
-    #[derive(Clone)]
-    enum HitAction {
-        Overview,
-        Refresh,
-        SearchBox,
-        KindFilter(Option<CatalogKind>),
-        DomainFilter(Option<String>),
-        TreeRow { idx: usize, toggle: bool },
-        JumpItem(String),
-        CopyPath(String),
-    }
-
-    struct HitBox {
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        action: HitAction,
-    }
-
-    impl HitBox {
-        fn contains(&self, px: i32, py: i32) -> bool {
-            px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
-        }
-    }
-
-    struct Canvas<'a> {
+    struct X11Surface<'a> {
         x11: &'a X11Lib,
         dpy: *mut Display,
         buf: Drawable,
@@ -1097,7 +1585,6 @@ mod x11 {
         font_bold: Font,
         char_w: i32,
         cairo: Option<&'a CairoTarget<'a>>,
-        hits: Vec<HitBox>,
     }
 
     fn rgb_f64(rgb: u32) -> (f64, f64, f64) {
@@ -1108,8 +1595,8 @@ mod x11 {
         )
     }
 
-    impl<'a> Canvas<'a> {
-        fn fill_rect(&self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+    impl<'a> ui::DrawSurface for X11Surface<'a> {
+        fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
             if w <= 0 || h <= 0 {
                 return;
             }
@@ -1136,7 +1623,7 @@ mod x11 {
             }
         }
 
-        fn stroke_rect(&self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+        fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
             if w <= 1 || h <= 1 {
                 return;
             }
@@ -1170,7 +1657,7 @@ mod x11 {
             }
         }
 
-        fn line(&self, x1: i32, y1: i32, x2: i32, y2: i32, rgb: u32) {
+        fn line(&mut self, x1: i32, y1: i32, x2: i32, y2: i32, rgb: u32) {
             if let Some(ct) = self.cairo {
                 let (r, g, b) = rgb_f64(rgb);
                 unsafe {
@@ -1188,7 +1675,7 @@ mod x11 {
             }
         }
 
-        fn text(&self, x: i32, y: i32, s: &str, rgb: u32, bold: bool, max_px: i32) {
+        fn text(&mut self, x: i32, y: i32, s: &str, rgb: u32, bold: bool, max_px: i32) {
             if max_px <= 0 || s.is_empty() {
                 return;
             }
@@ -1277,29 +1764,8 @@ mod x11 {
             }
         }
 
-        fn hit(&mut self, x: i32, y: i32, w: i32, h: i32, action: HitAction) {
-            self.hits.push(HitBox { x, y, w, h, action });
-        }
-
-        fn chip(
-            &mut self,
-            x: i32,
-            y: i32,
-            label: &str,
-            active: bool,
-            accent: u32,
-            action: HitAction,
-        ) -> i32 {
-            let w = (label.len() as i32 * self.char_w) + 16;
-            let h = 22;
-            let bg = if active { COL_SEL } else { COL_PANEL2 };
-            let border = if active { accent } else { COL_BORDER };
-            let fg = if active { COL_INK } else { COL_MUTED };
-            self.fill_rect(x, y, w, h, bg);
-            self.stroke_rect(x, y, w, h, border);
-            self.text(x + 8, y + 15, label, fg, active, w - 10);
-            self.hit(x, y, w, h, action);
-            w
+        fn char_w(&self) -> i32 {
+            self.char_w
         }
     }
 
@@ -1315,715 +1781,28 @@ mod x11 {
         0
     }
 
-    fn render_frame(c: &mut Canvas, st: &GuiState, width: i32, height: i32) {
-        c.hits.clear();
-        c.fill_rect(0, 0, width, height, COL_BG);
-
-        // === 1. Top Header Bar ===
-        let header_h = 112;
-        c.fill_rect(0, 0, width, header_h, COL_PANEL);
-        c.line(0, header_h - 1, width, header_h - 1, COL_BORDER);
-
-        // Brand & controls row
-        c.fill_rect(12, 8, 22, 22, COL_ACCENT);
-        c.text(19, 23, "d", COL_BG, true, 16);
-        let title = format!("dcue v{}  |  {}", st.snap.version, st.snap.registry_dir);
-        c.text(42, 23, &title, COL_INK, true, width - 380);
-
-        // Doctor badge
-        let doc_lbl = if st.snap.doctor.ok {
-            format!("doctor: OK ({})", st.snap.doctor.checked_projects)
-        } else {
-            format!(
-                "doctor: {}E/{}W",
-                st.snap.doctor.errors, st.snap.doctor.warnings
-            )
-        };
-        let doc_col = if st.snap.doctor.errors > 0 {
-            COL_ERR
-        } else if st.snap.doctor.warnings > 0 {
-            COL_WARN
-        } else {
-            COL_OK
-        };
-        let right_x = (width - 330).max(300);
-        let dw = c.chip(right_x, 8, &doc_lbl, false, doc_col, HitAction::Overview);
-        let ov_w = c.chip(
-            right_x + dw + 6,
-            8,
-            "Overview",
-            matches!(st.selection, Selection::None),
-            COL_ACCENT,
-            HitAction::Overview,
-        );
-        c.chip(
-            right_x + dw + ov_w + 12,
-            8,
-            "Refresh",
-            false,
-            COL_ACCENT,
-            HitAction::Refresh,
-        );
-
-        // Storage Tier Bars row (y = 38..68)
-        let tier_n = st.snap.tiers.len().max(1) as i32;
-        let tier_w = ((width - 24 - (tier_n - 1) * 10) / tier_n).max(200);
-        for (i, t) in st.snap.tiers.iter().enumerate() {
-            let tx = 12 + (i as i32) * (tier_w + 10);
-            let ty = 38;
-            c.fill_rect(tx, ty, tier_w, 30, COL_PANEL2);
-            c.stroke_rect(tx, ty, tier_w, 30, COL_BORDER);
-            let hdr = if let Some(ref err) = t.error {
-                format!("{}: ERR {}", t.label, err)
-            } else {
-                format!(
-                    "{}  {} / {} ({:.1}% / avail {})",
-                    t.label, t.used_human, t.total_human, t.used_pct, t.avail_human
-                )
-            };
-            c.text(tx + 8, ty + 14, &hdr, COL_MUTED, false, tier_w - 16);
-            let bar_x = tx + 8;
-            let bar_y = ty + 19;
-            let bar_w = (tier_w - 16).max(20);
-            c.fill_rect(bar_x, bar_y, bar_w, 6, COL_BG);
-            let pct = t.used_pct.clamp(0.0, 100.0);
-            let fill_w = ((bar_w as f64) * pct / 100.0).round() as i32;
-            let fill_col = if t.over_budget {
-                COL_ERR
-            } else if t.id == "hot" {
-                COL_HOT
-            } else {
-                COL_WARM
-            };
-            c.fill_rect(bar_x, bar_y, fill_w, 6, fill_col);
-            if let Some(b) = t.budget_pct {
-                let bx = bar_x + ((bar_w as f64) * (b as f64) / 100.0).round() as i32;
-                c.line(bx, bar_y - 2, bx, bar_y + 8, COL_INK);
-            }
-        }
-
-        // Search box + Kind filter chips row (y = 78..104)
-        let search_w = 220;
-        c.fill_rect(12, 78, search_w, 24, COL_BG);
-        c.stroke_rect(
-            12,
-            78,
-            search_w,
-            24,
-            if st.search_focused {
-                COL_ACCENT
-            } else {
-                COL_BORDER
-            },
-        );
-        let search_txt = if st.search_query.is_empty() {
-            if st.search_focused {
-                "type to filter..."
-            } else {
-                "/ Search tree..."
-            }
-        } else {
-            st.search_query.as_str()
-        };
-        c.text(
-            18,
-            94,
-            search_txt,
-            if st.search_query.is_empty() {
-                COL_MUTED
-            } else {
-                COL_INK
-            },
-            false,
-            search_w - 12,
-        );
-        c.hit(12, 78, search_w, 24, HitAction::SearchBox);
-
-        let mut cx = 12 + search_w + 8;
-        let all_lbl = format!("all({})", st.snap.counts.total);
-        cx += c.chip(
-            cx,
-            79,
-            &all_lbl,
-            st.kind_filter.is_none(),
-            COL_ACCENT,
-            HitAction::KindFilter(None),
-        ) + 4;
-        let kind_pairs = [
-            (CatalogKind::Code, "code", st.snap.counts.code),
-            (CatalogKind::Workspace, "work", st.snap.counts.workspace),
-            (CatalogKind::Dataset, "data", st.snap.counts.dataset),
-            (CatalogKind::Model, "model", st.snap.counts.model),
-            (CatalogKind::Archive, "arch", st.snap.counts.archive),
-            (CatalogKind::Component, "comp", st.snap.counts.component),
-            (CatalogKind::Repo, "repo", st.snap.counts.repo),
-            (CatalogKind::Runtime, "run", st.snap.counts.runtime),
-        ];
-        for (k, short, count) in kind_pairs {
-            let lbl = format!("{}({})", short, count);
-            if cx + (lbl.len() as i32 * c.char_w + 18) > width - 8 {
-                break;
-            }
-            cx += c.chip(
-                cx,
-                79,
-                &lbl,
-                st.kind_filter == Some(k),
-                kind_color(k),
-                HitAction::KindFilter(Some(k)),
-            ) + 4;
-        }
-
-        // === 2. Split Workspace (Left: Lazy Project Tree | Right: Inspector + Topology) ===
-        let body_y = header_h;
-        let footer_h = 24;
-        let body_h = (height - body_y - footer_h).max(100);
-        let left_w = ((width as f64) * 0.40).round() as i32;
-        let left_w = left_w.clamp(300, (width - 320).max(300));
-        let right_x0 = left_w;
-        let right_w = width - right_x0;
-
-        // Left pane background & subheader
-        c.fill_rect(0, body_y, left_w, body_h, COL_PANEL);
-        c.line(left_w - 1, body_y, left_w - 1, body_y + body_h, COL_BORDER);
-        c.fill_rect(0, body_y, left_w - 1, 24, COL_PANEL2);
-        c.line(0, body_y + 23, left_w - 1, body_y + 23, COL_BORDER);
-        let tree_hdr = format!(
-            "PROJECT TREE (lazy)  rows={}{}",
-            st.rows.len(),
-            st.domain_filter
-                .as_deref()
-                .map(|d| format!("  domain={}", d))
-                .unwrap_or_default()
-        );
-        c.text(10, body_y + 16, &tree_hdr, COL_MUTED, true, left_w - 20);
-
-        let row_h = 22;
-        let list_y = body_y + 26;
-        let max_vis = ((body_h - 28) / row_h).max(1) as usize;
-        let start = st.scroll_row.min(st.rows.len());
-        let end = (start + max_vis).min(st.rows.len());
-
-        for (offset, idx) in (start..end).enumerate() {
-            let ry = list_y + (offset as i32) * row_h;
-            let is_sel = idx == st.selected_row;
-            if is_sel {
-                c.fill_rect(4, ry, left_w - 9, row_h - 1, COL_SEL);
-                c.stroke_rect(4, ry, left_w - 9, row_h - 1, COL_ACCENT);
-            }
-
-            match &st.rows[idx] {
-                FlatRow::Domain {
-                    name,
-                    shown,
-                    warnings,
-                    expanded,
-                } => {
-                    if !is_sel {
-                        c.fill_rect(4, ry, left_w - 9, row_h - 2, COL_PANEL2);
-                    }
-                    let marker = if *expanded { "v" } else { ">" };
-                    let warn_str = if *warnings > 0 {
-                        format!(" [!{}]", warnings)
-                    } else {
-                        String::new()
-                    };
-                    let txt = format!("{} {} ({}){}", marker, name, shown, warn_str);
-                    c.text(10, ry + 15, &txt, COL_INK, true, left_w - 20);
-                    c.hit(
-                        4,
-                        ry,
-                        left_w - 9,
-                        row_h,
-                        HitAction::TreeRow { idx, toggle: true },
-                    );
-                }
-                FlatRow::Category {
-                    category,
-                    shown,
-                    expanded,
-                    ..
-                } => {
-                    let marker = if *expanded { "v" } else { ">" };
-                    let txt = format!("{} {} ({})", marker, category, shown);
-                    c.text(22, ry + 15, &txt, COL_MUTED, true, left_w - 30);
-                    c.hit(
-                        4,
-                        ry,
-                        left_w - 9,
-                        row_h,
-                        HitAction::TreeRow { idx, toggle: true },
-                    );
-                }
-                FlatRow::Item {
-                    item_id,
-                    depth,
-                    expanded,
-                    can_expand,
-                } => {
-                    if let Some(it) = st.item_by_id.get(item_id) {
-                        let indent = 12 + (*depth as i32) * 14;
-                        let chevron = if *can_expand {
-                            if *expanded {
-                                "v"
-                            } else {
-                                ">"
-                            }
-                        } else {
-                            " "
-                        };
-                        c.text(indent, ry + 15, chevron, COL_MUTED, false, 14);
-                        c.fill_rect(indent + 14, ry + 7, 7, 7, kind_color(it.kind));
-                        let mut badges = Vec::new();
-                        if it.is_git {
-                            badges.push("git");
-                        }
-                        if it.hot_path.is_some() {
-                            badges.push("H");
-                        }
-                        if it.warm_path.is_some() {
-                            badges.push("W");
-                        }
-                        if it.restricted {
-                            badges.push("LOCK");
-                        }
-                        let badge_str = if badges.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" [{}]", badges.join("/"))
-                        };
-                        let label = format!("{}{}", it.name, badge_str);
-                        let col = if it.restricted { COL_LOCK } else { COL_INK };
-                        c.text(indent + 26, ry + 15, &label, col, false, left_w - indent - 34);
-                        // Clicking chevron toggles lazy expansion; clicking label selects
-                        if *can_expand {
-                            c.hit(
-                                indent - 2,
-                                ry,
-                                18,
-                                row_h,
-                                HitAction::TreeRow { idx, toggle: true },
-                            );
-                        }
-                        c.hit(
-                            indent + 16,
-                            ry,
-                            (left_w - indent - 20).max(20),
-                            row_h,
-                            HitAction::TreeRow { idx, toggle: false },
-                        );
-                    }
-                }
-                FlatRow::FsEntry {
-                    entry,
-                    depth,
-                    expanded,
-                } => {
-                    let indent = 12 + (*depth as i32) * 14;
-                    let can_exp = entry.is_dir && !entry.restricted;
-                    let chevron = if can_exp {
-                        if *expanded {
-                            "v"
-                        } else {
-                            ">"
-                        }
-                    } else {
-                        " "
-                    };
-                    c.text(indent, ry + 15, chevron, COL_MUTED, false, 14);
-                    let suffix = if entry.restricted {
-                        " [LOCK]".to_string()
-                    } else if entry.is_dir {
-                        "/".to_string()
-                    } else {
-                        entry
-                            .size_human
-                            .as_deref()
-                            .map(|s| format!(" ({})", s))
-                            .unwrap_or_default()
-                    };
-                    let txt = format!("{}{}", entry.name, suffix);
-                    let col = if entry.restricted {
-                        COL_LOCK
-                    } else if entry.is_dir {
-                        COL_ACCENT
-                    } else {
-                        COL_MUTED
-                    };
-                    c.text(indent + 16, ry + 15, &txt, col, false, left_w - indent - 24);
-                    c.hit(
-                        4,
-                        ry,
-                        left_w - 9,
-                        row_h,
-                        HitAction::TreeRow {
-                            idx,
-                            toggle: can_exp,
-                        },
-                    );
-                }
-                FlatRow::FsMessage { text, depth } => {
-                    let indent = 12 + (*depth as i32) * 14;
-                    c.text(indent, ry + 15, text, COL_MUTED, false, left_w - indent - 14);
-                }
-            }
-        }
-
-        // === 3. Right Pane (Overview OR Selected Item Inspector + Visual Topology) ===
-        render_right_pane(c, st, right_x0 + 12, body_y + 12, right_w - 24, body_h - 24);
-
-        // === 4. Footer Status Bar ===
-        let fy = height - footer_h;
-        c.fill_rect(0, fy, width, footer_h, COL_PANEL2);
-        c.line(0, fy, width, fy, COL_BORDER);
-        let hint = st.status_toast.as_deref().unwrap_or(
-            "Keys: Up/Down navigate | Enter/Right lazy-expand | Left collapse | / search | c copy path | r refresh | q quit",
-        );
-        c.text(10, fy + 16, hint, COL_MUTED, false, width - 20);
-    }
-
-    fn render_right_pane(c: &mut Canvas, st: &GuiState, x: i32, y: i32, w: i32, _h: i32) {
-        match &st.selection {
-            Selection::None => {
-                // Card 1: Domain x Kind stacked bar chart
-                let card_h = (st.snap.domains.len() as i32 * 32 + 62).max(140);
-                c.fill_rect(x, y, w, card_h, COL_PANEL);
-                c.stroke_rect(x, y, w, card_h, COL_BORDER);
-                c.text(
-                    x + 12,
-                    y + 22,
-                    "WORKSPACE OVERVIEW / DOMAIN DISTRIBUTION (click row to filter)",
-                    COL_INK,
-                    true,
-                    w - 130,
-                );
-                if st.domain_filter.is_some() {
-                    c.chip(
-                        x + w - 110,
-                        y + 6,
-                        "Clear Filter",
-                        true,
-                        COL_ACCENT,
-                        HitAction::DomainFilter(None),
-                    );
-                }
-                let total = st.snap.counts.total.max(1) as f64;
-                let max_bar = (w - 180).max(80);
-                for (idx, dom) in st.snap.domains.iter().enumerate() {
-                    let ry = y + 42 + (idx as i32) * 32;
-                    let active = st
-                        .domain_filter
-                        .as_deref()
-                        .is_some_and(|d| d.eq_ignore_ascii_case(&dom.name));
-                    if active {
-                        c.fill_rect(x + 8, ry - 4, w - 16, 26, COL_SEL);
-                    }
-                    c.text(x + 14, ry + 13, &dom.name, COL_INK, true, 96);
-                    let bw = (((dom.total_items as f64) / total) * (max_bar as f64))
-                        .round()
-                        .max(8.0) as i32;
-                    let mut sx = x + 114;
-                    let mut kind_counts: HashMap<CatalogKind, usize> = HashMap::new();
-                    for cat in &dom.categories {
-                        for it in &cat.items {
-                            *kind_counts.entry(it.kind).or_insert(0) += 1;
-                        }
-                    }
-                    for k in [
-                        CatalogKind::Code,
-                        CatalogKind::Workspace,
-                        CatalogKind::Dataset,
-                        CatalogKind::Model,
-                        CatalogKind::Archive,
-                        CatalogKind::Asset,
-                        CatalogKind::Component,
-                        CatalogKind::Repo,
-                        CatalogKind::Runtime,
-                        CatalogKind::Installer,
-                    ] {
-                        if let Some(&cnt) = kind_counts.get(&k) {
-                            let seg = (((cnt as f64) / (dom.total_items.max(1) as f64))
-                                * (bw as f64))
-                                .round()
-                                .max(2.0) as i32;
-                            c.fill_rect(sx, ry, seg, 16, kind_color(k));
-                            sx += seg;
-                        }
-                    }
-                    let count_str = format!("{}", dom.total_items);
-                    c.text(sx + 8, ry + 13, &count_str, COL_MUTED, false, 50);
-                    c.hit(
-                        x + 8,
-                        ry - 4,
-                        w - 16,
-                        26,
-                        HitAction::DomainFilter(if active {
-                            None
-                        } else {
-                            Some(dom.name.clone())
-                        }),
-                    );
-                }
-
-                // Card 2: Cross-link & Doctor summary
-                let y2 = y + card_h + 12;
-                let doc_h = 130 + (st.snap.doctor.findings.len().min(6) as i32 * 20);
-                c.fill_rect(x, y2, w, doc_h, COL_PANEL);
-                c.stroke_rect(x, y2, w, doc_h, COL_BORDER);
-                c.text(
-                    x + 12,
-                    y2 + 22,
-                    "ECOSYSTEM HEALTH & LAZY EXPLORER",
-                    COL_INK,
-                    true,
-                    w - 24,
-                );
-                let line1 = format!(
-                    "Indexed {} items across {} domains  |  {} code/workspace/repo relation edges",
-                    st.snap.counts.total,
-                    st.snap.domains.len(),
-                    st.snap.relations.len()
-                );
-                c.text(x + 12, y2 + 46, &line1, COL_MUTED, false, w - 24);
-                let line2 = "Click '>' on any category or project in the left tree to lazy-load directories on demand.";
-                c.text(x + 12, y2 + 66, line2, COL_ACCENT, false, w - 24);
-                let doc_line = if st.snap.doctor.ok {
-                    format!(
-                        "Doctor: OK ({} roots, {} registered projects, 0 issues)",
-                        st.snap.doctor.checked_roots, st.snap.doctor.checked_projects
-                    )
-                } else {
-                    format!(
-                        "Doctor: {} errors / {} warnings",
-                        st.snap.doctor.errors, st.snap.doctor.warnings
-                    )
-                };
-                c.text(
-                    x + 12,
-                    y2 + 92,
-                    &doc_line,
-                    if st.snap.doctor.ok { COL_OK } else { COL_WARN },
-                    true,
-                    w - 24,
-                );
-                for (i, f) in st.snap.doctor.findings.iter().take(6).enumerate() {
-                    let ftxt = format!("[{}/{}] {}", f.severity, f.category, f.message);
-                    c.text(
-                        x + 16,
-                        y2 + 116 + (i as i32) * 20,
-                        &ftxt,
-                        if f.severity == "error" {
-                            COL_ERR
-                        } else {
-                            COL_WARN
-                        },
-                        false,
-                        w - 32,
-                    );
-                }
-            }
-            Selection::Fs(ent) => {
-                c.fill_rect(x, y, w, 150, COL_PANEL);
-                c.stroke_rect(x, y, w, 150, COL_BORDER);
-                let title = format!(
-                    "{}{}",
-                    ent.name,
-                    if ent.is_dir { "/" } else { "" }
-                );
-                c.text(x + 12, y + 24, &title, COL_INK, true, w - 24);
-                let meta = format!(
-                    "type={}  size={}  restricted={}",
-                    if ent.is_dir { "directory" } else { "file" },
-                    ent.size_human.as_deref().unwrap_or("-"),
-                    if ent.restricted { "LOCK" } else { "no" }
-                );
-                c.text(
-                    x + 12,
-                    y + 48,
-                    &meta,
-                    if ent.restricted { COL_LOCK } else { COL_MUTED },
-                    false,
-                    w - 24,
-                );
-                c.fill_rect(x + 12, y + 66, w - 92, 26, COL_PANEL2);
-                c.stroke_rect(x + 12, y + 66, w - 92, 26, COL_BORDER);
-                c.text(x + 20, y + 83, &ent.path, COL_INK, false, w - 108);
-                c.chip(
-                    x + w - 72,
-                    y + 68,
-                    "Copy",
-                    false,
-                    COL_ACCENT,
-                    HitAction::CopyPath(ent.path.clone()),
-                );
-                if ent.restricted {
-                    c.text(
-                        x + 12,
-                        y + 116,
-                        "LOCK: Restricted metadata-only directory (inner files are never read).",
-                        COL_LOCK,
-                        true,
-                        w - 24,
-                    );
-                }
-            }
-            Selection::Item(id) => {
-                let Some(it) = st.item_by_id.get(id) else {
-                    return;
-                };
-                // Card 1: Item details + paths
-                let mut paths: Vec<(&str, &str)> = Vec::new();
-                if let Some(ref cp) = it.code_path {
-                    paths.push(("CODE", cp.as_str()));
-                }
-                if let Some(ref hp) = it.hot_path {
-                    paths.push(("HOT", hp.as_str()));
-                }
-                if let Some(ref wp) = it.warm_path {
-                    paths.push(("WARM", wp.as_str()));
-                }
-                if paths.is_empty() && !it.primary_path.is_empty() {
-                    paths.push(("PATH", it.primary_path.as_str()));
-                }
-                let card_h = 92 + (paths.len() as i32 * 30) + if it.restricted { 26 } else { 0 };
-                c.fill_rect(x, y, w, card_h, COL_PANEL);
-                c.stroke_rect(x, y, w, card_h, COL_BORDER);
-                c.text(x + 12, y + 24, &it.name, COL_INK, true, w - 24);
-                let sub = format!(
-                    "kind={}  domain={}  category={}{}{}",
-                    it.kind.as_str(),
-                    it.domain,
-                    it.category,
-                    it.status
-                        .as_deref()
-                        .map(|s| format!("  status={}", s))
-                        .unwrap_or_default(),
-                    if it.is_git { "  [git]" } else { "" }
-                );
-                c.text(x + 12, y + 46, &sub, kind_color(it.kind), false, w - 24);
-                if !it.summary.is_empty() {
-                    c.text(x + 12, y + 66, &it.summary, COL_MUTED, false, w - 24);
-                }
-                let mut py = y + 82;
-                if it.restricted {
-                    c.text(
-                        x + 12,
-                        py + 12,
-                        "LOCK: Restricted metadata-only directory (inner files are never read).",
-                        COL_LOCK,
-                        true,
-                        w - 24,
-                    );
-                    py += 26;
-                }
-                for (lbl, p) in paths {
-                    c.fill_rect(x + 12, py, w - 92, 24, COL_PANEL2);
-                    c.stroke_rect(x + 12, py, w - 92, 24, COL_BORDER);
-                    let row_txt = format!("[{}] {}", lbl, p);
-                    c.text(x + 18, py + 16, &row_txt, COL_INK, false, w - 104);
-                    c.chip(
-                        x + w - 72,
-                        py + 1,
-                        "Copy",
-                        false,
-                        COL_ACCENT,
-                        HitAction::CopyPath(p.to_string()),
-                    );
-                    py += 30;
-                }
-
-                // Card 2: Visual Relationship Topology Diagram
-                let ty = y + card_h + 12;
-                let mut right_nodes: Vec<(String, u32, Option<String>)> = Vec::new();
-                if let Some(ref hp) = it.hot_path {
-                    right_nodes.push((
-                        format!("HOT: {}", hp),
-                        COL_HOT,
-                        it.linked_workspaces.first().cloned(),
-                    ));
-                }
-                if let Some(ref wp) = it.warm_path {
-                    right_nodes.push((
-                        format!("WARM: {}", wp),
-                        COL_WARM,
-                        it.linked_workspaces.first().cloned(),
-                    ));
-                }
-                for rid in it.linked_repos.iter().take(5) {
-                    let lbl = st
-                        .item_by_id
-                        .get(rid)
-                        .map(|r| format!("repo: {}", r.name))
-                        .unwrap_or_else(|| rid.clone());
-                    right_nodes.push((lbl, COL_REPO, Some(rid.clone())));
-                }
-                let mut left_nodes: Vec<(String, u32, Option<String>)> = Vec::new();
-                for cid in it.linked_components.iter().take(4) {
-                    let lbl = st
-                        .item_by_id
-                        .get(cid)
-                        .map(|r| format!("comp: {}", r.name))
-                        .unwrap_or_else(|| cid.clone());
-                    left_nodes.push((lbl, COL_COMP, Some(cid.clone())));
-                }
-
-                let rows_n = right_nodes.len().max(left_nodes.len()).max(1) as i32;
-                let topo_h = (rows_n * 40 + 64).max(150);
-                c.fill_rect(x, ty, w, topo_h, COL_PANEL);
-                c.stroke_rect(x, ty, w, topo_h, COL_BORDER);
-                c.text(
-                    x + 12,
-                    ty + 22,
-                    "RELATIONSHIP TOPOLOGY (click connected node to jump)",
-                    COL_INK,
-                    true,
-                    w - 24,
-                );
-
-                let box_w = ((w - 84) / 3).clamp(120, 210);
-                let cx = x + (w - box_w) / 2;
-                let cy = ty + 34 + (topo_h - 46) / 2 - 20;
-                let lx = x + 14;
-                let rx = x + w - box_w - 14;
-
-                // Draw left connected nodes
-                for (i, (lbl, col, target)) in left_nodes.iter().enumerate() {
-                    let ny = ty + 42 + (i as i32) * 38;
-                    c.line(lx + box_w, ny + 14, cx, cy + 20, *col);
-                    c.fill_rect(lx, ny, box_w, 28, COL_PANEL2);
-                    c.stroke_rect(lx, ny, box_w, 28, *col);
-                    c.text(lx + 6, ny + 18, lbl, COL_INK, false, box_w - 12);
-                    if let Some(tid) = target {
-                        c.hit(lx, ny, box_w, 28, HitAction::JumpItem(tid.clone()));
-                    }
-                }
-
-                // Draw right connected nodes
-                for (i, (lbl, col, target)) in right_nodes.iter().enumerate() {
-                    let ny = ty + 42 + (i as i32) * 38;
-                    c.line(cx + box_w, cy + 20, rx, ny + 14, *col);
-                    c.fill_rect(rx, ny, box_w, 28, COL_PANEL2);
-                    c.stroke_rect(rx, ny, box_w, 28, *col);
-                    c.text(rx + 6, ny + 18, lbl, COL_INK, false, box_w - 12);
-                    if let Some(tid) = target {
-                        c.hit(rx, ny, box_w, 28, HitAction::JumpItem(tid.clone()));
-                    }
-                }
-
-                // Draw center node
-                c.fill_rect(cx, cy, box_w, 40, COL_BG);
-                c.stroke_rect(cx, cy, box_w, 40, kind_color(it.kind));
-                c.text(cx + 8, cy + 17, &it.name, COL_INK, true, box_w - 16);
-                let csub = format!("{} / {}", it.kind.as_str(), it.domain);
-                c.text(cx + 8, cy + 33, &csub, kind_color(it.kind), false, box_w - 16);
-            }
-        }
-    }
-
     pub fn run_native_x11_gui(ctx: RuntimeContext) -> Result<()> {
         if !has_gui_display() {
             bail!("no X11 DISPLAY available");
         }
+
+        let mut instance_lock = match GuiInstanceLock::try_acquire() {
+            Ok(GuiLockAcquire::Acquired(lock)) => Some(lock),
+            Ok(GuiLockAcquire::AlreadyRunning(existing)) => {
+                if existing.win != 0 {
+                    focus_x11_window(existing.win as Window);
+                }
+                eprintln!(
+                    "dcue: native X11 GUI already running (pid {}); focused existing window.",
+                    existing.pid
+                );
+                return Ok(());
+            }
+            Err(_) => None,
+        };
+
+        let _sig_guard = SignalStopGuard::install();
+
         let x11 = X11Lib::open().ok_or_else(|| anyhow::anyhow!("failed to load libX11.so.6"))?;
         let dpy = unsafe { (x11.open_display)(ptr::null()) };
         if dpy.is_null() {
@@ -2038,15 +1817,64 @@ mod x11 {
         let visual = unsafe { (x11.default_visual)(dpy, screen) };
         let pango_cairo = PangoCairoLib::open();
 
-        let mut width: i32 = 1200;
-        let mut height: i32 = 760;
+        let screen_w = x11
+            .display_width
+            .map(|f| unsafe { f(dpy, screen) })
+            .unwrap_or(1920);
+        let screen_h = x11
+            .display_height
+            .map(|f| unsafe { f(dpy, screen) })
+            .unwrap_or(1080);
+
+        let monitors = query_xrandr_monitors(&x11, dpy, root);
+        let caller_xy = caller_xy_from_env().or_else(|| {
+            let query_ptr = x11.query_pointer?;
+            let mut root_ret: Window = 0;
+            let mut child_ret: Window = 0;
+            let mut root_x: c_int = 0;
+            let mut root_y: c_int = 0;
+            let mut win_x: c_int = 0;
+            let mut win_y: c_int = 0;
+            let mut mask: c_uint = 0;
+            let ok = unsafe {
+                query_ptr(
+                    dpy,
+                    root,
+                    &mut root_ret,
+                    &mut child_ret,
+                    &mut root_x,
+                    &mut root_y,
+                    &mut win_x,
+                    &mut win_y,
+                    &mut mask,
+                )
+            };
+            if ok != 0 {
+                Some((root_x, root_y))
+            } else {
+                None
+            }
+        });
+        let target_mon = select_target_monitor(&monitors, caller_xy);
+        let (win_x, win_y, mut width, mut height) = match target_mon {
+            Some(mon) => {
+                let (w, h) = compute_initial_window_size(mon.w, mon.h);
+                let x = mon.x.saturating_add(((mon.w - w) / 2).max(0));
+                let y = mon.y.saturating_add(((mon.h - h) / 2).max(0));
+                (x, y, w, h)
+            }
+            None => {
+                let (w, h) = compute_initial_window_size(screen_w, screen_h);
+                (80, 60, w, h)
+            }
+        };
 
         let win = unsafe {
             (x11.create_simple_window)(
                 dpy,
                 root,
-                80,
-                60,
+                win_x,
+                win_y,
                 width as c_uint,
                 height as c_uint,
                 0,
@@ -2054,9 +1882,104 @@ mod x11 {
                 COL_BG as c_ulong,
             )
         };
+        if let Some(ref mut lock) = instance_lock {
+            lock.record_window(win as u64);
+        }
+
         let title_c = CString::new("dcue - Project Tree & Storage Map")?;
+        let mut net_wm_state: Atom = 0;
+        let mut max_horz: Atom = 0;
+        let mut max_vert: Atom = 0;
         unsafe {
             (x11.store_name)(dpy, win, title_c.as_ptr());
+            if let Some(change_prop) = x11.change_property {
+                let prop_mode_replace: c_int = 0;
+                let net_wm_name = (x11.intern_atom)(dpy, c"_NET_WM_NAME".as_ptr(), 0);
+                let utf8_string = (x11.intern_atom)(dpy, c"UTF8_STRING".as_ptr(), 0);
+                let title_bytes = b"dcue - Project Tree & Storage Map";
+                if net_wm_name != 0 && utf8_string != 0 {
+                    change_prop(
+                        dpy,
+                        win,
+                        net_wm_name,
+                        utf8_string,
+                        8,
+                        prop_mode_replace,
+                        title_bytes.as_ptr(),
+                        title_bytes.len() as c_int,
+                    );
+                }
+                let wm_class = (x11.intern_atom)(dpy, c"WM_CLASS".as_ptr(), 0);
+                let class_bytes = b"dcue\0dcue\0";
+                if wm_class != 0 {
+                    change_prop(
+                        dpy,
+                        win,
+                        wm_class,
+                        XA_STRING,
+                        8,
+                        prop_mode_replace,
+                        class_bytes.as_ptr(),
+                        class_bytes.len() as c_int,
+                    );
+                }
+                let net_wm_pid = (x11.intern_atom)(dpy, c"_NET_WM_PID".as_ptr(), 0);
+                if net_wm_pid != 0 {
+                    let pid_val: [c_ulong; 1] = [std::process::id() as c_ulong];
+                    change_prop(
+                        dpy,
+                        win,
+                        net_wm_pid,
+                        XA_CARDINAL,
+                        32,
+                        prop_mode_replace,
+                        pid_val.as_ptr() as *const u8,
+                        1,
+                    );
+                }
+                // ICCCM WM_NORMAL_HINTS: pin target monitor position + min size so EWMH WMs
+                // maximize on the opposite monitor when 2+ monitors are attached.
+                let mut size_hints: [c_long; 18] = [0; 18];
+                let pos_flags = if monitors.len() >= 2 {
+                    US_POSITION | P_POSITION | P_SIZE | P_MIN_SIZE
+                } else {
+                    P_POSITION | P_SIZE | P_MIN_SIZE
+                };
+                size_hints[0] = pos_flags;
+                size_hints[1] = win_x as c_long;
+                size_hints[2] = win_y as c_long;
+                size_hints[3] = width as c_long;
+                size_hints[4] = height as c_long;
+                size_hints[5] = 640;
+                size_hints[6] = 420;
+                change_prop(
+                    dpy,
+                    win,
+                    XA_WM_NORMAL_HINTS,
+                    XA_WM_SIZE_HINTS,
+                    32,
+                    prop_mode_replace,
+                    size_hints.as_ptr() as *const u8,
+                    18,
+                );
+                // Request maximized initial window state before mapping (EWMH)
+                net_wm_state = (x11.intern_atom)(dpy, c"_NET_WM_STATE".as_ptr(), 0);
+                max_horz = (x11.intern_atom)(dpy, c"_NET_WM_STATE_MAXIMIZED_HORZ".as_ptr(), 0);
+                max_vert = (x11.intern_atom)(dpy, c"_NET_WM_STATE_MAXIMIZED_VERT".as_ptr(), 0);
+                if net_wm_state != 0 && max_horz != 0 && max_vert != 0 {
+                    let states: [Atom; 2] = [max_horz, max_vert];
+                    change_prop(
+                        dpy,
+                        win,
+                        net_wm_state,
+                        XA_ATOM,
+                        32,
+                        prop_mode_replace,
+                        states.as_ptr() as *const u8,
+                        2,
+                    );
+                }
+            }
             (x11.select_input)(
                 dpy,
                 win,
@@ -2067,7 +1990,41 @@ mod x11 {
         let mut wm_delete = unsafe { (x11.intern_atom)(dpy, c"WM_DELETE_WINDOW".as_ptr(), 0) };
         unsafe {
             (x11.set_wm_protocols)(dpy, win, &mut wm_delete, 1);
+            if monitors.len() >= 2 {
+                if let Some(move_win) = x11.move_window {
+                    let _ = move_win(dpy, win, win_x, win_y);
+                }
+            }
             (x11.map_window)(dpy, win);
+            // Send EWMH _NET_WM_STATE ClientMessage for WMs that ignore pre-map property alone
+            if let Some(send_event) = x11.send_event {
+                if net_wm_state != 0 && max_horz != 0 && max_vert != 0 {
+                    let mut ev = XEvent { pad: [0; 24] };
+                    ev.xclient = XClientMessageEvent {
+                        r#type: CLIENT_MESSAGE,
+                        serial: 0,
+                        send_event: 1,
+                        display: dpy,
+                        window: win,
+                        message_type: net_wm_state,
+                        format: 32,
+                        data: [
+                            NET_WM_STATE_ADD,
+                            max_horz as c_long,
+                            max_vert as c_long,
+                            1,
+                            0,
+                        ],
+                    };
+                    let _ = send_event(
+                        dpy,
+                        root,
+                        0,
+                        SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                        &mut ev,
+                    );
+                }
+            }
             (x11.flush)(dpy);
         }
 
@@ -2100,9 +2057,9 @@ mod x11 {
             .and_then(|pc| unsafe { CairoTarget::new(pc, dpy, backbuf, visual, width, height) });
         let mut hits: Vec<HitBox> = Vec::new();
         let mut dirty = true;
-        let mut running = true;
+        let mut running = !GUI_STOP_SIGNALED.load(Ordering::Relaxed);
 
-        while running {
+        while running && !GUI_STOP_SIGNALED.load(Ordering::Relaxed) {
             while unsafe { (x11.pending)(dpy) } > 0 {
                 let mut ev = XEvent { pad: [0; 24] };
                 unsafe {
@@ -2164,40 +2121,7 @@ mod x11 {
                                 }
                             }
                             if let Some(act) = action {
-                                match act {
-                                    HitAction::Overview => {
-                                        st.selection = Selection::None;
-                                    }
-                                    HitAction::Refresh => {
-                                        st.refresh();
-                                    }
-                                    HitAction::SearchBox => {
-                                        st.search_focused = true;
-                                    }
-                                    HitAction::KindFilter(k) => {
-                                        st.kind_filter = k;
-                                        st.scroll_row = 0;
-                                        st.rebuild_rows();
-                                    }
-                                    HitAction::DomainFilter(d) => {
-                                        st.domain_filter = d;
-                                        st.scroll_row = 0;
-                                        st.rebuild_rows();
-                                    }
-                                    HitAction::TreeRow { idx, toggle } => {
-                                        st.activate_row(idx, toggle);
-                                    }
-                                    HitAction::JumpItem(id) => {
-                                        st.selection = Selection::Item(id);
-                                    }
-                                    HitAction::CopyPath(p) => {
-                                        if copy_to_clipboard(&p) {
-                                            st.status_toast = Some(format!("Copied: {}", p));
-                                        } else {
-                                            st.status_toast = Some(format!("Path: {}", p));
-                                        }
-                                    }
-                                }
+                                ui::apply_hit_action(&mut st, act);
                                 dirty = true;
                             }
                         }
@@ -2205,82 +2129,27 @@ mod x11 {
                     KEY_PRESS => {
                         let mut kev = unsafe { ev.xkey };
                         let ks = unsafe { (x11.lookup_keysym)(&mut kev, 0) };
-                        if st.search_focused {
-                            if ks == XK_ESCAPE {
-                                st.search_focused = false;
-                                st.search_query.clear();
-                                st.rebuild_rows();
-                            } else if ks == XK_RETURN || ks == XK_KP_ENTER {
-                                st.search_focused = false;
-                            } else if ks == XK_BACKSPACE {
-                                st.search_query.pop();
-                                st.scroll_row = 0;
-                                st.rebuild_rows();
-                            } else if (0x20..=0x7e).contains(&ks) {
-                                st.search_query.push((ks as u8) as char);
-                                st.scroll_row = 0;
-                                st.rebuild_rows();
+                        let gkey = match ks {
+                            XK_ESCAPE => Some(GuiKey::Escape),
+                            XK_RETURN | XK_KP_ENTER => Some(GuiKey::Return),
+                            XK_BACKSPACE => Some(GuiKey::Backspace),
+                            XK_LEFT => Some(GuiKey::Left),
+                            XK_UP => Some(GuiKey::Up),
+                            XK_RIGHT => Some(GuiKey::Right),
+                            XK_DOWN => Some(GuiKey::Down),
+                            XK_PAGE_UP => Some(GuiKey::PageUp),
+                            XK_PAGE_DOWN => Some(GuiKey::PageDown),
+                            0x20..=0x7e => Some(GuiKey::Char((ks as u8) as char)),
+                            _ => None,
+                        };
+                        if let Some(k) = gkey {
+                            let (quit, redraw) = ui::apply_key(&mut st, k, height);
+                            if quit {
+                                running = false;
                             }
-                            dirty = true;
-                        } else {
-                            match ks {
-                                XK_ESCAPE | 0x71 => running = false, // Esc or 'q'
-                                0x2f => {
-                                    // '/'
-                                    st.search_focused = true;
-                                }
-                                0x72 => {
-                                    // 'r'
-                                    st.refresh();
-                                }
-                                0x63 => {
-                                    // 'c' copy selected path
-                                    if let Some(p) = st.selected_path() {
-                                        if copy_to_clipboard(&p) {
-                                            st.status_toast = Some(format!("Copied: {}", p));
-                                        } else {
-                                            st.status_toast = Some(format!("Path: {}", p));
-                                        }
-                                    }
-                                }
-                                XK_UP if st.selected_row > 0 => {
-                                    st.selected_row -= 1;
-                                    if st.selected_row < st.scroll_row {
-                                        st.scroll_row = st.selected_row;
-                                    }
-                                    st.select_row_only(st.selected_row);
-                                }
-                                XK_DOWN if st.selected_row + 1 < st.rows.len() => {
-                                    st.selected_row += 1;
-                                    let max_vis = ((height - 164) / 22).max(1) as usize;
-                                    if st.selected_row >= st.scroll_row + max_vis {
-                                        st.scroll_row = st.selected_row + 1 - max_vis;
-                                    }
-                                    st.select_row_only(st.selected_row);
-                                }
-                                XK_PAGE_UP => {
-                                    st.selected_row = st.selected_row.saturating_sub(15);
-                                    st.scroll_row = st.scroll_row.saturating_sub(15);
-                                    st.select_row_only(st.selected_row);
-                                }
-                                XK_PAGE_DOWN if !st.rows.is_empty() => {
-                                    st.selected_row =
-                                        (st.selected_row + 15).min(st.rows.len() - 1);
-                                    let max_vis = ((height - 164) / 22).max(1) as usize;
-                                    if st.selected_row >= st.scroll_row + max_vis {
-                                        st.scroll_row = st.selected_row + 1 - max_vis;
-                                    }
-                                    st.select_row_only(st.selected_row);
-                                }
-                                XK_RETURN | XK_KP_ENTER | XK_RIGHT => {
-                                    st.activate_row(st.selected_row, true);
-                                }
-                                XK_LEFT => {
-                                    st.collapse_current();
-                                }
-                                _ => {}
+                            if redraw {
+                                dirty = true;
                             }
-                            dirty = true;
                         }
                     }
                     _ => {}
@@ -2288,7 +2157,7 @@ mod x11 {
             }
 
             if dirty {
-                let mut canvas = Canvas {
+                let mut surf = X11Surface {
                     x11: &x11,
                     dpy,
                     buf: backbuf,
@@ -2297,9 +2166,9 @@ mod x11 {
                     font_bold,
                     char_w: 8,
                     cairo: cairo_target.as_ref(),
-                    hits: Vec::new(),
                 };
-                render_frame(&mut canvas, &st, width, height);
+                let mut canvas = ui::Canvas::new(&mut surf);
+                ui::render_frame(&mut canvas, &st, width, height);
                 if let Some(ref ct) = cairo_target {
                     ct.flush();
                 }

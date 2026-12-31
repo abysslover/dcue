@@ -456,3 +456,99 @@ fn lazy_dir_listing_and_gui_state_expand_on_demand_and_block_restricted_paths() 
         .iter()
         .any(|r| matches!(r, FlatRow::FsEntry { entry, .. } if entry.name == "src" && entry.is_dir)));
 }
+
+#[test]
+fn monitor_selection_opens_on_opposite_monitor_from_caller_xy() {
+    use dcue::commands::gui::{
+        compute_initial_window_size, parse_caller_xy, parse_lock_metadata, sanitize_display_tag,
+        select_target_monitor, ExistingGuiInstance, MonitorRect,
+    };
+
+    assert_eq!(parse_caller_xy("1920,540"), Some((1920, 540)));
+    assert_eq!(parse_caller_xy(" -300 , 400 "), Some((-300, 400)));
+    assert_eq!(parse_caller_xy("bad"), None);
+
+    assert_eq!(sanitize_display_tag(":0.0"), "d0");
+    assert_eq!(sanitize_display_tag(":0"), "d0");
+    assert_eq!(sanitize_display_tag(":99"), "d99");
+    assert_eq!(sanitize_display_tag(""), "default");
+
+    assert_eq!(
+        parse_lock_metadata("pid=4242\nwin=123456\n"),
+        ExistingGuiInstance {
+            pid: 4242,
+            win: 123456
+        }
+    );
+
+    let (w, h) = compute_initial_window_size(1920, 1080);
+    assert!((760..=1760).contains(&w));
+    assert!((480..=1020).contains(&h));
+
+    let left = MonitorRect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+        primary: true,
+    };
+    let right = MonitorRect {
+        x: 1920,
+        y: 0,
+        w: 2560,
+        h: 1440,
+        primary: false,
+    };
+
+    assert_eq!(select_target_monitor(&[], Some((100, 100))), None);
+    assert_eq!(select_target_monitor(&[left], Some((100, 100))), Some(left));
+    // Caller on left monitor -> opens on right monitor
+    assert_eq!(
+        select_target_monitor(&[left, right], Some((500, 500))),
+        Some(right)
+    );
+    // Caller on right monitor -> opens on left monitor
+    assert_eq!(
+        select_target_monitor(&[left, right], Some((2500, 700))),
+        Some(left)
+    );
+    // No caller_xy -> opens on non-primary opposite monitor
+    assert_eq!(select_target_monitor(&[left, right], None), Some(right));
+}
+
+#[cfg(unix)]
+#[test]
+fn gui_instance_lock_enforces_single_instance_and_releases_on_drop() {
+    use dcue::commands::gui::{probe_existing_gui_at, GuiInstanceLock, GuiLockAcquire};
+
+    let tmp = TempDir::new().unwrap();
+    let lock_path = tmp.path().join("dcue-test.lock");
+
+    assert_eq!(probe_existing_gui_at(&lock_path), None);
+
+    let mut first = match GuiInstanceLock::try_acquire_at(&lock_path).unwrap() {
+        GuiLockAcquire::Acquired(lock) => lock,
+        GuiLockAcquire::AlreadyRunning(_) => panic!("expected first lock acquire to succeed"),
+    };
+    first.record_window(0x2a00_0001);
+
+    let probed = probe_existing_gui_at(&lock_path).expect("active lock should be probed");
+    assert_eq!(probed.pid, std::process::id());
+    assert_eq!(probed.win, 0x2a00_0001);
+
+    match GuiInstanceLock::try_acquire_at(&lock_path).unwrap() {
+        GuiLockAcquire::AlreadyRunning(existing) => {
+            assert_eq!(existing.pid, std::process::id());
+            assert_eq!(existing.win, 0x2a00_0001);
+        }
+        GuiLockAcquire::Acquired(_) => panic!("second acquire should see AlreadyRunning"),
+    }
+
+    drop(first);
+    assert_eq!(probe_existing_gui_at(&lock_path), None);
+
+    match GuiInstanceLock::try_acquire_at(&lock_path).unwrap() {
+        GuiLockAcquire::Acquired(_) => {}
+        GuiLockAcquire::AlreadyRunning(_) => panic!("re-acquire after drop should succeed"),
+    }
+}
