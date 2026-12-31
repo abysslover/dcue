@@ -1,4 +1,4 @@
-use crate::commands::tree::{run_tree, TreeOptions, TreeSnapshot};
+use crate::commands::tree::{list_dir_lazy, run_tree, TreeOptions, TreeSnapshot};
 use crate::registry::RuntimeContext;
 use anyhow::{bail, Context, Result};
 use std::io::{BufRead, BufReader, Write};
@@ -318,6 +318,60 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
                 &bytes,
             )?;
         }
+        "/api/v0/dcue/ls" => {
+            let raw_path = query_param(query, "path").unwrap_or_default();
+            let decoded = percent_decode(raw_path);
+            if decoded.trim().is_empty() {
+                let body = b"{\"error\":\"missing path query parameter\"}";
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    "",
+                    if method == "HEAD" { &[] } else { body },
+                )?;
+                return Ok(());
+            }
+            match list_dir_lazy(&state.ctx, Path::new(&decoded)) {
+                Ok(listing) => {
+                    let bytes = if method == "HEAD" {
+                        Vec::new()
+                    } else {
+                        serde_json::to_vec(&listing)?
+                    };
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        "",
+                        &bytes,
+                    )?;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let status = if msg.starts_with("restricted_path")
+                        || msg.starts_with("forbidden_path")
+                    {
+                        "403 Forbidden"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    let err_json = serde_json::json!({ "error": msg });
+                    let bytes = if method == "HEAD" {
+                        Vec::new()
+                    } else {
+                        serde_json::to_vec(&err_json)?
+                    };
+                    write_response(
+                        &mut stream,
+                        status,
+                        "application/json; charset=utf-8",
+                        "",
+                        &bytes,
+                    )?;
+                }
+            }
+        }
         _ => {
             let body = if method == "HEAD" {
                 Vec::new()
@@ -335,6 +389,48 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
     }
 
     Ok(())
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for kv in query.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn write_response(
@@ -662,6 +758,42 @@ aside.tree-pane {
   gap: 6px;
   min-width: 0;
 }
+.exp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.exp-btn:hover { background: var(--panel-2); color: var(--accent); }
+.lazy-list {
+  margin-left: 16px;
+  border-left: 1px dotted var(--border);
+  padding-left: 5px;
+}
+.fs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.fs-row:hover { background: var(--panel-hover); }
+.fs-row.selected {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel-2));
+  border-color: var(--accent);
+}
 .item-name {
   white-space: nowrap;
   overflow: hidden;
@@ -886,8 +1018,13 @@ __DCUE_BOOTSTRAP__
     query: "",
     flags: new Set(),
     selectedId: null,
+    selectedFs: null,
     collapsedDomains: new Set(),
     collapsedCats: new Set(),
+    catsInitialized: false,
+    expandedPaths: new Set(),
+    lazyCache: new Map(),
+    lazyLoading: new Set(),
     visibleIds: []
   };
 
@@ -948,11 +1085,15 @@ __DCUE_BOOTSTRAP__
     state.itemById.clear();
     for (const d of snap.domains) {
       for (const c of d.categories) {
+        if (!state.catsInitialized) {
+          state.collapsedCats.add(d.name + "/" + c.name);
+        }
         for (const it of c.items) {
           state.itemById.set(it.id, it);
         }
       }
     }
+    state.catsInitialized = true;
     if (state.selectedId && !state.itemById.has(state.selectedId)) {
       state.selectedId = null;
     }
@@ -960,6 +1101,78 @@ __DCUE_BOOTSTRAP__
     renderKindChips();
     renderTree();
     renderDetail();
+  }
+
+  async function toggleLazyDir(dirPath) {
+    if (state.expandedPaths.has(dirPath)) {
+      state.expandedPaths.delete(dirPath);
+      renderTree();
+      return;
+    }
+    state.expandedPaths.add(dirPath);
+    if (!state.lazyCache.has(dirPath) && !state.lazyLoading.has(dirPath)) {
+      const boot = $("dcue-bootstrap");
+      if (boot) {
+        state.lazyCache.set(dirPath, { error: "Live directory expansion requires `dcue --web` server mode." });
+        renderTree();
+        return;
+      }
+      state.lazyLoading.add(dirPath);
+      renderTree();
+      try {
+        const res = await fetch("/api/v0/dcue/ls?path=" + encodeURIComponent(dirPath), { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok) {
+          state.lazyCache.set(dirPath, { error: data.error || ("HTTP " + res.status) });
+        } else {
+          state.lazyCache.set(dirPath, data);
+        }
+      } catch (err) {
+        state.lazyCache.set(dirPath, { error: err.message });
+      } finally {
+        state.lazyLoading.delete(dirPath);
+        renderTree();
+      }
+      return;
+    }
+    renderTree();
+  }
+
+  function renderLazyChildren(dirPath) {
+    if (!state.expandedPaths.has(dirPath)) return "";
+    if (state.lazyLoading.has(dirPath)) {
+      return '<div class="lazy-list"><div class="muted" style="padding:2px 6px;font-size:11px">Loading...</div></div>';
+    }
+    const cached = state.lazyCache.get(dirPath);
+    if (!cached) return "";
+    if (cached.error) {
+      return `<div class="lazy-list"><div class="muted" style="padding:2px 6px;font-size:11px">${esc(cached.error)}</div></div>`;
+    }
+    if (!cached.entries || !cached.entries.length) {
+      return '<div class="lazy-list"><div class="muted" style="padding:2px 6px;font-size:11px">(empty)</div></div>';
+    }
+    return `<div class="lazy-list">${cached.entries.map(ent => {
+      const isExp = ent.is_dir && !ent.restricted && state.expandedPaths.has(ent.path);
+      const exp = ent.is_dir && !ent.restricted
+        ? `<span class="exp-btn" data-lazy-dir="${esc(ent.path)}">${isExp ? "v" : ">"}</span>`
+        : '<span class="exp-btn" style="opacity:0.35"> </span>';
+      const sel = state.selectedFs && state.selectedFs.path === ent.path ? " selected" : "";
+      const tag = ent.restricted
+        ? '<span class="badge lock">LOCK</span>'
+        : ent.is_dir
+          ? '<span class="badge">dir</span>'
+          : (ent.size_human ? `<span class="badge">${esc(ent.size_human)}</span>` : "");
+      return `<div>
+        <div class="fs-row${sel}" data-fs-path="${esc(ent.path)}" data-fs-dir="${ent.is_dir ? "1" : "0"}" data-fs-size="${esc(ent.size_human || "")}" data-fs-lock="${ent.restricted ? "1" : "0"}" data-fs-name="${esc(ent.name)}">
+          <div class="item-left">
+            ${exp}
+            <span class="item-name" title="${esc(ent.path)}">${esc(ent.name)}${ent.is_dir ? "/" : ""}</span>
+          </div>
+          <div class="badges">${tag}</div>
+        </div>
+        ${isExp ? renderLazyChildren(ent.path) : ""}
+      </div>`;
+    }).join("")}</div>`;
   }
 
   function renderHeader() {
@@ -1032,7 +1245,7 @@ __DCUE_BOOTSTRAP__
         const catClosed = !state.query && state.collapsedCats.has(catKey);
         const rows = catClosed ? "" : items.map(it => {
           visIds.push(it.id);
-          const sel = state.selectedId === it.id ? " selected" : "";
+          const sel = state.selectedId === it.id && !state.selectedFs ? " selected" : "";
           const b = [];
           if (it.is_git) b.push('<span class="badge git">git</span>');
           if (it.hot_path) b.push('<span class="badge hot">H</span>');
@@ -1041,12 +1254,21 @@ __DCUE_BOOTSTRAP__
           if (it.linked_repos.length) b.push('<span class="badge repo">R:' + it.linked_repos.length + '</span>');
           if (it.health === "warn") b.push('<span class="badge warn">!</span>');
           if (it.health === "error") b.push('<span class="badge err">ERR</span>');
-          return `<div class="item-row${sel}" data-id="${esc(it.id)}">
-            <div class="item-left">
-              <span class="dot" style="background:${KIND_COLORS[it.kind] || '#888'}"></span>
-              <span class="item-name" title="${esc(it.primary_path)}">${esc(it.name)}</span>
+          const canExpand = !it.restricted && !!it.primary_path;
+          const isExp = canExpand && state.expandedPaths.has(it.primary_path);
+          const expHtml = canExpand
+            ? `<span class="exp-btn" data-lazy-dir="${esc(it.primary_path)}" title="Lazy expand directory">${isExp ? "v" : ">"}</span>`
+            : '<span class="exp-btn" style="opacity:0.35"> </span>';
+          return `<div>
+            <div class="item-row${sel}" data-id="${esc(it.id)}">
+              <div class="item-left">
+                ${expHtml}
+                <span class="dot" style="background:${KIND_COLORS[it.kind] || '#888'}"></span>
+                <span class="item-name" title="${esc(it.primary_path)}">${esc(it.name)}</span>
+              </div>
+              <div class="badges">${b.join("")}</div>
             </div>
-            <div class="badges">${b.join("")}</div>
+            ${isExp ? renderLazyChildren(it.primary_path) : ""}
           </div>`;
         }).join("");
 
@@ -1185,6 +1407,21 @@ __DCUE_BOOTSTRAP__
   function renderDetail() {
     const pane = $("detail-pane");
     const s = state.snap;
+
+    if (state.selectedFs) {
+      const f = state.selectedFs;
+      pane.innerHTML = `<div class="card">
+        <h2><span>${esc(f.name)}${f.isDir ? "/" : ""}</span><span class="badges"><span class="pill">${f.isDir ? "directory" : "file"}</span>${f.size ? `<span class="pill">${esc(f.size)}</span>` : ""}${f.locked ? '<span class="pill lock">LOCK</span>' : ""}</span></h2>
+        ${f.locked ? '<div class="banner-lock"><strong>Restricted Metadata-Only Directory</strong>: Inner files cannot be expanded or inspected.</div>' : ""}
+        <div style="margin-top:8px" class="path-row">
+          <span class="pill">PATH</span>
+          <span class="path-val" title="${esc(f.path)}">${esc(f.path)}</span>
+          <button class="btn" data-copy="${esc(f.path)}" style="padding:2px 7px;font-size:11px">Copy</button>
+        </div>
+      </div>`;
+      return;
+    }
+
     const it = state.selectedId ? state.itemById.get(state.selectedId) : null;
 
     if (!it) {
@@ -1292,8 +1529,28 @@ __DCUE_BOOTSTRAP__
   });
 
   $("tree-scroll").addEventListener("click", (e) => {
+    const lazyBtn = e.target.closest("[data-lazy-dir]");
+    if (lazyBtn) {
+      e.stopPropagation();
+      toggleLazyDir(lazyBtn.dataset.lazyDir);
+      return;
+    }
+    const fsRow = e.target.closest("[data-fs-path]");
+    if (fsRow) {
+      state.selectedFs = {
+        path: fsRow.dataset.fsPath,
+        name: fsRow.dataset.fsName,
+        isDir: fsRow.dataset.fsDir === "1",
+        size: fsRow.dataset.fsSize || "",
+        locked: fsRow.dataset.fsLock === "1"
+      };
+      renderTree();
+      renderDetail();
+      return;
+    }
     const row = e.target.closest("[data-id]");
     if (row) {
+      state.selectedFs = null;
       state.selectedId = row.dataset.id;
       renderTree();
       renderDetail();
@@ -1339,8 +1596,8 @@ __DCUE_BOOTSTRAP__
     }
   });
 
-  $("btn-overview").addEventListener("click", () => { state.selectedId = null; renderTree(); renderDetail(); });
-  $("meta-doctor").addEventListener("click", () => { state.selectedId = null; renderTree(); renderDetail(); });
+  $("btn-overview").addEventListener("click", () => { state.selectedFs = null; state.selectedId = null; renderTree(); renderDetail(); });
+  $("meta-doctor").addEventListener("click", () => { state.selectedFs = null; state.selectedId = null; renderTree(); renderDetail(); });
   $("btn-refresh").addEventListener("click", () => loadSnapshot(true).catch(err => toast("Refresh failed: " + err.message)));
   $("btn-theme").addEventListener("click", () => {
     const cur = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";

@@ -11,7 +11,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const TREE_SCHEMA_VERSION: u32 = 1;
 
@@ -20,7 +20,26 @@ pub struct TreeOptions {
     pub domain: Option<String>,
     pub kind: Option<CatalogKind>,
     pub refresh: bool,
-    pub max_items_per_category: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LazyChildEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_human: Option<String>,
+    pub restricted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LazyDirListing {
+    pub path: String,
+    pub total: usize,
+    pub entries: Vec<LazyChildEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -427,9 +446,6 @@ pub fn run_tree(ctx: &RuntimeContext, opts: &TreeOptions) -> Result<TreeSnapshot
                     warning_count += 1;
                 }
             }
-            if let Some(limit) = opts.max_items_per_category {
-                items.truncate(limit);
-            }
             categories.push(TreeCategoryNode {
                 name: cat_name,
                 total_items: full_cat_count,
@@ -623,6 +639,164 @@ fn norm_path(p: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
+fn collect_restricted_roots(ctx: &RuntimeContext) -> Vec<PathBuf> {
+    let mut roots = vec![
+        ctx.warm_root.join("shared/datasets/restricted"),
+        ctx.hot_root.join("shared/datasets/restricted"),
+    ];
+    for spec in &ctx.policy.catalog.restricted_dataset_dirs {
+        roots.push(ctx.resolve_warm_path(&spec.path));
+    }
+    let restricted_sens: HashSet<String> = ctx
+        .policy
+        .catalog
+        .restricted_sensitivities
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for sens in &restricted_sens {
+        roots.push(ctx.warm_root.join("archive").join(sens));
+    }
+    for zone in &ctx.policy.catalog.archive_zones {
+        let zp = Path::new(&zone.zone);
+        let zname = zp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&zone.zone)
+            .to_ascii_lowercase();
+        if zone.metadata_only || restricted_sens.contains(&zname) {
+            if zp.is_absolute() {
+                roots.push(zp.to_path_buf());
+            } else {
+                roots.push(ctx.warm_root.join("archive").join(&zone.zone));
+            }
+        }
+    }
+    roots
+}
+
+/// Returns true if `target` is inside any restricted / metadata-only directory.
+pub fn is_path_restricted(ctx: &RuntimeContext, target: &Path) -> bool {
+    let restricted_roots = collect_restricted_roots(ctx);
+    let canon_target = fs::canonicalize(target).ok();
+    for rr in restricted_roots {
+        if target == rr || target.starts_with(&rr) {
+            return true;
+        }
+        if let Some(ref ct) = canon_target {
+            if ct == &rr || ct.starts_with(&rr) {
+                return true;
+            }
+            if let Ok(crr) = fs::canonicalize(&rr) {
+                if ct == &crr || ct.starts_with(&crr) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_path_within_allowed_roots(ctx: &RuntimeContext, canonical_target: &Path) -> bool {
+    let mut allowed: Vec<PathBuf> = vec![ctx.warm_root.clone(), ctx.hot_root.clone()];
+    for cr in &ctx.policy.catalog.code_roots {
+        if !cr.trim().is_empty() {
+            allowed.push(crate::registry::expand_tilde(cr.trim()));
+        }
+    }
+    for ct in &ctx.policy.catalog.code_trees {
+        if !ct.path.trim().is_empty() {
+            allowed.push(ctx.resolve_warm_path(&ct.path));
+        }
+    }
+    for root in allowed {
+        if canonical_target == root || canonical_target.starts_with(&root) {
+            return true;
+        }
+        if let Ok(cr) = fs::canonicalize(&root) {
+            if canonical_target == cr || canonical_target.starts_with(&cr) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Shallow depth-1 lazy directory listing for on-demand tree expansion (no recursion, no depth cap).
+/// Strictly refuses paths outside managed roots and paths inside restricted/metadata-only zones.
+pub fn list_dir_lazy(ctx: &RuntimeContext, target: &Path) -> Result<LazyDirListing> {
+    if is_path_restricted(ctx, target) {
+        anyhow::bail!("restricted_path: directory is metadata-only and cannot be expanded");
+    }
+    let canonical = fs::canonicalize(target)
+        .map_err(|e| anyhow::anyhow!("cannot resolve path {}: {}", target.display(), e))?;
+    if !is_path_within_allowed_roots(ctx, &canonical) {
+        anyhow::bail!(
+            "forbidden_path: {} is outside managed workspace roots",
+            target.display()
+        );
+    }
+    if is_path_restricted(ctx, &canonical) {
+        anyhow::bail!("restricted_path: directory is metadata-only and cannot be expanded");
+    }
+    if !canonical.is_dir() {
+        anyhow::bail!("not a directory: {}", target.display());
+    }
+
+    let mut entries: Vec<LazyChildEntry> = Vec::new();
+    let rd = fs::read_dir(&canonical)
+        .map_err(|e| anyhow::anyhow!("failed to read {}: {}", canonical.display(), e))?;
+
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name == ".git" || name == ".lico" {
+            continue;
+        }
+        let child_path = target.join(&name);
+        let Ok(sym_meta) = fs::symlink_metadata(&child_path) else {
+            continue;
+        };
+        let is_symlink = sym_meta.file_type().is_symlink();
+        let meta = if is_symlink {
+            fs::metadata(&child_path).unwrap_or(sym_meta)
+        } else {
+            sym_meta
+        };
+        let is_dir = meta.is_dir();
+        let restricted = is_path_restricted(ctx, &child_path);
+        let (size_bytes, size_human) = if !is_dir && !restricted {
+            let sz = meta.len();
+            (Some(sz), Some(format_bytes(sz)))
+        } else {
+            (None, None)
+        };
+
+        entries.push(LazyChildEntry {
+            name,
+            path: child_path.display().to_string(),
+            is_dir,
+            is_symlink,
+            size_bytes,
+            size_human,
+            restricted,
+        });
+    }
+
+    // Sort directories first, then case-insensitive name
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    let total = entries.len();
+    Ok(LazyDirListing {
+        path: target.display().to_string(),
+        total,
+        entries,
+    })
+}
+
 pub fn print_tree_snapshot(snap: &TreeSnapshot, json: bool, compact: bool) -> Result<()> {
     use std::io::{self, Write};
 
@@ -741,15 +915,6 @@ pub fn print_tree_snapshot(snap: &TreeSnapshot, json: bool, compact: bool) -> Re
                         item_branch,
                         item.name,
                         flags.join("/")
-                    )?;
-                }
-                if cat.items.len() < cat.total_items {
-                    writeln!(
-                        out,
-                        "{}{}└── ... (+{} more; use --limit or `dcue --web`)",
-                        dom_prefix,
-                        cat_prefix,
-                        cat.total_items - cat.items.len()
                     )?;
                 }
             }

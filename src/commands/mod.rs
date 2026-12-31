@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod comp;
 pub mod doctor;
 pub mod gc;
+pub mod gui;
 pub mod init;
 pub mod path;
 pub mod repo;

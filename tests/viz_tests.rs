@@ -1,5 +1,6 @@
 use dcue::commands::catalog::{run_catalog_build, CatalogBuildOptions, CatalogKind};
-use dcue::commands::tree::{run_tree, TreeOptions};
+use dcue::commands::gui::{FlatRow, GuiState, Selection};
+use dcue::commands::tree::{is_path_restricted, list_dir_lazy, run_tree, TreeOptions};
 use dcue::commands::web::{
     render_visualization_html, spawn_web_server, write_static_html, WebServerOptions,
 };
@@ -376,4 +377,82 @@ fn web_server_serves_ui_health_tree_doctor_and_static_html_safely() {
 
     let escaped_check = render_visualization_html(Some("{\"x\":\"</script><img onerror=1>\"}"));
     assert!(escaped_check.contains("<\\/script>"));
+}
+
+#[test]
+fn lazy_dir_listing_and_gui_state_expand_on_demand_and_block_restricted_paths() {
+    let fx = VizFixture::new();
+    let alpha_dir = fx.ctx.warm_root.join("code/work/alpha");
+    fs::create_dir_all(alpha_dir.join("src/nested")).unwrap();
+    fs::write(alpha_dir.join("src/nested/main.rs"), "fn main() {}\n").unwrap();
+
+    // 1. Direct lazy listing works depth-1 without recursion and sorts dirs before files
+    let listing = list_dir_lazy(&fx.ctx, &alpha_dir).unwrap();
+    assert!(listing.entries.iter().any(|e| e.name == "src" && e.is_dir));
+    assert!(listing
+        .entries
+        .iter()
+        .any(|e| e.name == "README.md" && !e.is_dir));
+    let nested = list_dir_lazy(&fx.ctx, &alpha_dir.join("src")).unwrap();
+    assert!(nested.entries.iter().any(|e| e.name == "nested" && e.is_dir));
+
+    // 2. Restricted directories and out-of-root paths are strictly blocked
+    let restricted_wave = fx.ctx.warm_root.join("shared/datasets/restricted/Intake/wave_01");
+    assert!(is_path_restricted(&fx.ctx, &restricted_wave));
+    let err = list_dir_lazy(&fx.ctx, &restricted_wave).unwrap_err();
+    assert!(err.to_string().contains("restricted_path"));
+
+    let outside_err = list_dir_lazy(&fx.ctx, std::path::Path::new("/etc")).unwrap_err();
+    assert!(outside_err.to_string().contains("forbidden_path"));
+
+    // 3. HTTP /api/v0/dcue/ls enforces the exact same guard
+    let srv = spawn_web_server(
+        fx.ctx.clone(),
+        &WebServerOptions {
+            bind_host: "127.0.0.1".to_string(),
+            port: 0,
+            open_browser: false,
+        },
+    )
+    .unwrap();
+    let (h_ok, b_ok) = http_request(
+        srv.port,
+        "GET",
+        &format!("/api/v0/dcue/ls?path={}", alpha_dir.display()),
+    );
+    assert!(h_ok.starts_with("HTTP/1.1 200 OK"), "{}", h_ok);
+    assert!(b_ok.contains("\"name\":\"src\""));
+
+    let (h_forb, _) = http_request(
+        srv.port,
+        "GET",
+        &format!("/api/v0/dcue/ls?path={}", restricted_wave.display()),
+    );
+    assert!(h_forb.starts_with("HTTP/1.1 403"), "{}", h_forb);
+    let (h_etc, _) = http_request(srv.port, "GET", "/api/v0/dcue/ls?path=/etc");
+    assert!(h_etc.starts_with("HTTP/1.1 403"), "{}", h_etc);
+    srv.stop();
+
+    // 4. Native GUI state starts with categories collapsed and lazily expands project dirs on demand
+    let mut gui = GuiState::new(fx.ctx.clone()).unwrap();
+    assert!(gui.rows.iter().all(|r| !matches!(r, FlatRow::Item { .. })));
+
+    let apps_idx = gui
+        .rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::Category { category, .. } if category == "apps"))
+        .unwrap();
+    gui.activate_row(apps_idx, true);
+
+    let alpha_idx = gui
+        .rows
+        .iter()
+        .position(|r| matches!(r, FlatRow::Item { item_id, .. } if item_id.ends_with("/alpha")))
+        .unwrap();
+    gui.activate_row(alpha_idx, true);
+    assert!(matches!(gui.selection, Selection::Item(_)));
+    assert!(gui
+        .rows
+        .iter()
+        .any(|r| matches!(r, FlatRow::FsEntry { entry, .. } if entry.name == "src" && entry.is_dir)));
 }

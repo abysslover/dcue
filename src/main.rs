@@ -15,6 +15,7 @@ use dcue::commands::{
     },
     doctor::{print_doctor_report, run_doctor},
     gc::{print_gc_report, run_gc, GcMode, GcOptions},
+    gui::{has_gui_display, run_native_gui, spawn_detached_gui},
     init::{print_init_report, run_init, InitOptions},
     path::resolve_project_path,
     repo::{
@@ -76,6 +77,14 @@ struct Cli {
     /// Open `--web` UI in the default browser
     #[arg(long, default_value_t = false)]
     open: bool,
+
+    /// Keep the default native GUI window attached to the foreground terminal
+    #[arg(long, alias = "foreground", default_value_t = false)]
+    fg: bool,
+
+    /// Internal flag used by the detached native GUI child process
+    #[arg(long, hide = true, default_value_t = false)]
+    gui_fg: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -610,10 +619,6 @@ struct TreeArgs {
     #[arg(long, default_value_t = false)]
     refresh: bool,
 
-    /// Limit items displayed per category in terminal tree mode
-    #[arg(long)]
-    limit: Option<usize>,
-
     /// Output canonical TreeSnapshot JSON (for Lico integration and scripts)
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -674,10 +679,57 @@ fn run() -> Result<ExitCode> {
     }
 
     let Some(command) = cli.command else {
+        if cli.gui_fg || cli.fg {
+            let ctx = RuntimeContext::load(
+                cli.registry.as_deref(),
+                cli.hot_root.as_deref(),
+                cli.warm_root.as_deref(),
+                cli.jobs,
+            )?;
+            if has_gui_display() {
+                run_native_gui(ctx)?;
+            } else {
+                println!(
+                    "dcue: no GUI display available; showing project tree (run `dcue -h` for CLI commands)."
+                );
+                let snap = run_tree(&ctx, &TreeOptions::default())?;
+                print_tree_snapshot(&snap, false, false)?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        if has_gui_display() {
+            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            let mut child = spawn_detached_gui(&raw_args)?;
+            let pid = child.id();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    eprintln!(
+                        "dcue: native GUI exited ({}); run `dcue --fg` for details or `dcue -h` for CLI commands.",
+                        status
+                    );
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+            println!(
+                "dcue: native GUI opened (pid {}). Run `dcue -h` for CLI commands.",
+                pid
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        let ctx = RuntimeContext::load(
+            cli.registry.as_deref(),
+            cli.hot_root.as_deref(),
+            cli.warm_root.as_deref(),
+            cli.jobs,
+        )?;
         println!(
-            "dcue {}: run `dcue -h` for CLI commands, `dcue tree` for project tree, or `dcue --web` for interactive visualization.",
-            env!("CARGO_PKG_VERSION")
+            "dcue: no GUI display available; showing project tree (run `dcue -h` for CLI commands)."
         );
+        let snap = run_tree(&ctx, &TreeOptions::default())?;
+        print_tree_snapshot(&snap, false, false)?;
         return Ok(ExitCode::SUCCESS);
     };
 
@@ -1033,7 +1085,6 @@ fn run() -> Result<ExitCode> {
                     domain: args.domain,
                     kind: args.kind,
                     refresh: args.refresh,
-                    max_items_per_category: args.limit,
                 },
             )?;
             if let Some(html_path) = args.html {
