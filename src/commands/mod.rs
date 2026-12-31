@@ -11,3 +11,5 @@ pub mod setup;
 pub mod status;
 pub mod sync;
 pub mod tier;
+pub mod tree;
+pub mod web;

@@ -7,6 +7,7 @@ Instead of letting coding agents wander through deep `find` scans, scatter tempo
 ## Features
 
 - **One-Command Onboarding (`dcue setup`)**: Bootstraps `~/.config/dcue/config.toml`, a portable registry (`policy.toml`), initial `CATALOG.md` / `catalog.json`, and optional compact (`~300B`, `0600`, symlink-safe) Lico plugin wiring via `dcue setup --attach-lico --apply`.
+- **Project Tree & Interactive Web Visualization (`dcue tree` / `dcue --web`)**: Renders a hierarchical domain/category/project tree with Hot/Warm storage tier bars, 10-kind filter chips, doctor health badges, and interactive SVG code/workspace/repo/component topology (plus `dcue tree --json` and `--html` export for Lico integration).
 - **Sub-10ms Local Catalog (`dcue find` / `dcue catalog`)**: Replaces recursive `find` / broad `ls` with a shallowly indexed catalog across code projects, data workspaces, datasets, models, archives, components, reference repos, and runtimes, keeping restricted/sensitive paths strictly metadata-only.
 - **Managed Project Workspaces (`dcue init` / `dcue path` / `dcue status` / `dcue doctor` / `dcue sync`)**: Separates code repos from hot/warm data workspaces (`inputs`, `runs`, `deliverables`, `scratch`, `cache`) with manifest drift detection and repair.
 - **Safe Cache GC & Tiering (`dcue gc` / `dcue tier move` / `dcue archive`)**: Dry-run by default; cleans only reproducible caches while protecting active builds and scratch/deliverables.
@@ -29,6 +30,12 @@ dcue setup --code-root ~/projects --attach-lico --apply
 dcue find my-project
 dcue catalog list
 dcue doctor
+
+# Visualize project tree & storage map (CLI, JSON, static HTML, or interactive web UI)
+dcue tree
+dcue tree --json
+dcue tree --html ./dcue-map.html
+dcue --web --port 3847
 ```
 
 ## Configuration

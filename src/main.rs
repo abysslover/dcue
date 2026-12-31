@@ -30,6 +30,8 @@ use dcue::commands::{
     status::{print_status_report, run_status, StatusTierFilter},
     sync::{print_sync_report, run_sync},
     tier::{print_tier_move_report, run_tier_move, TierMoveOptions},
+    tree::{print_tree_snapshot, run_tree, TreeOptions},
+    web::{run_web_server_blocking, write_static_html, WebServerOptions},
 };
 use dcue::registry::RuntimeContext;
 use dcue::schema::{Domain, Sensitivity, Slot, Tier};
@@ -59,8 +61,24 @@ struct Cli {
     #[arg(long, global = true)]
     jobs: Option<usize>,
 
+    /// Start the interactive HTTP visualization server (alias for `dcue web`)
+    #[arg(long, default_value_t = false)]
+    web: bool,
+
+    /// Bind address for `--web` mode (default: 127.0.0.1)
+    #[arg(long, alias = "host", default_value = "127.0.0.1")]
+    bind: String,
+
+    /// Listening port for `--web` mode (default: 3847; 0 for ephemeral)
+    #[arg(long, default_value_t = 3847)]
+    port: u16,
+
+    /// Open `--web` UI in the default browser
+    #[arg(long, default_value_t = false)]
+    open: bool,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -106,6 +124,13 @@ enum Commands {
 
     /// Initialize portable dcue user config, registry policy, catalog, and optional Lico catalog.json integration (dry-run by default)
     Setup(SetupArgs),
+
+    /// Show hierarchical project tree, storage tier usage, health, and relationship graph (supports --json and --html export)
+    Tree(TreeArgs),
+
+    /// Start the interactive HTTP web visualization server (project tree, storage tiers, SVG topology, JSON API)
+    #[command(visible_alias = "serve")]
+    Web(WebArgs),
 }
 
 #[derive(Args)]
@@ -571,6 +596,52 @@ struct SetupArgs {
     json: bool,
 }
 
+#[derive(Args)]
+struct TreeArgs {
+    /// Filter by domain slug
+    #[arg(long)]
+    domain: Option<String>,
+
+    /// Filter by catalog entry kind
+    #[arg(long, value_enum)]
+    kind: Option<CatalogKind>,
+
+    /// Rebuild catalog in memory instead of reading cached catalog.json
+    #[arg(long, default_value_t = false)]
+    refresh: bool,
+
+    /// Limit items displayed per category in terminal tree mode
+    #[arg(long)]
+    limit: Option<usize>,
+
+    /// Output canonical TreeSnapshot JSON (for Lico integration and scripts)
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    /// Emit compact single-line JSON (used with --json)
+    #[arg(long, default_value_t = false)]
+    compact: bool,
+
+    /// Export a self-contained static HTML visualization file
+    #[arg(long)]
+    html: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct WebArgs {
+    /// Bind address (default: 127.0.0.1)
+    #[arg(long, alias = "host", default_value = "127.0.0.1")]
+    bind: String,
+
+    /// Listening port (default: 3847; 0 for ephemeral)
+    #[arg(long, default_value_t = 3847)]
+    port: u16,
+
+    /// Open visualization UI in the default browser
+    #[arg(long, default_value_t = false)]
+    open: bool,
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -583,7 +654,34 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
-    if let Commands::Setup(args) = cli.command {
+
+    if cli.web && cli.command.is_none() {
+        let ctx = RuntimeContext::load(
+            cli.registry.as_deref(),
+            cli.hot_root.as_deref(),
+            cli.warm_root.as_deref(),
+            cli.jobs,
+        )?;
+        run_web_server_blocking(
+            ctx,
+            &WebServerOptions {
+                bind_host: cli.bind,
+                port: cli.port,
+                open_browser: cli.open,
+            },
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let Some(command) = cli.command else {
+        println!(
+            "dcue {}: run `dcue -h` for CLI commands, `dcue tree` for project tree, or `dcue --web` for interactive visualization.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    if let Commands::Setup(args) = command {
         let report = run_setup(&SetupOptions {
             config_path: args.config,
             registry_dir: cli.registry,
@@ -610,7 +708,7 @@ fn run() -> Result<ExitCode> {
         cli.jobs,
     )?;
 
-    match cli.command {
+    match command {
         Commands::Init(args) => {
             let report = run_init(
                 &ctx,
@@ -928,6 +1026,35 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Setup(_) => unreachable!("handled before RuntimeContext::load"),
+        Commands::Tree(args) => {
+            let snap = run_tree(
+                &ctx,
+                &TreeOptions {
+                    domain: args.domain,
+                    kind: args.kind,
+                    refresh: args.refresh,
+                    max_items_per_category: args.limit,
+                },
+            )?;
+            if let Some(html_path) = args.html {
+                write_static_html(&snap, &html_path)?;
+                println!("Wrote static visualization HTML: {}", html_path.display());
+            } else {
+                print_tree_snapshot(&snap, args.json, args.compact)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Web(args) => {
+            run_web_server_blocking(
+                ctx,
+                &WebServerOptions {
+                    bind_host: args.bind,
+                    port: args.port,
+                    open_browser: args.open,
+                },
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
