@@ -1,6 +1,6 @@
 use crate::commands::ssh::{
-    discover_ssh_hosts, list_remote_dir_lazy, probe_local_mounts, probe_ssh_host,
-    probe_ssh_hosts_parallel, RawMountInfo, SshHostEntry, SshHostProbe,
+    discover_ssh_hosts, probe_local_mounts, sort_probes, RawMountInfo, SshHostEntry, SshHostProbe,
+    SshPool,
 };
 use crate::commands::tree::{list_dir_lazy, run_tree, LazyDirListing, TreeOptions, TreeSnapshot};
 use crate::commands::worker::{dispatch_dcue_worker, WorkerStartOptions};
@@ -34,6 +34,7 @@ pub struct WebServerOptions {
     pub bind_host: String,
     pub port: u16,
     pub open_browser: bool,
+    pub auto_probe_ssh: bool,
 }
 
 impl Default for WebServerOptions {
@@ -42,6 +43,7 @@ impl Default for WebServerOptions {
             bind_host: "127.0.0.1".to_string(),
             port: 3847,
             open_browser: false,
+            auto_probe_ssh: true,
         }
     }
 }
@@ -67,7 +69,35 @@ struct SharedWebState {
     cached_snapshot: Mutex<TreeSnapshot>,
     ssh_entries: Mutex<Vec<SshHostEntry>>,
     ssh_probes: Mutex<HashMap<String, SshHostProbe>>,
+    ssh_pool: Arc<SshPool>,
+    ssh_scanning: Arc<AtomicBool>,
     local_mounts: Vec<RawMountInfo>,
+}
+
+fn spawn_web_ssh_scan(state: Arc<SharedWebState>) {
+    if state
+        .ssh_scanning
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("dcue-web-ssh".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let entries = state
+                .ssh_entries
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            state.ssh_pool.probe_hosts_staged(&entries, |probe| {
+                if let Ok(mut g) = state.ssh_probes.lock() {
+                    g.insert(probe.alias.clone(), probe.clone());
+                }
+            });
+            state.ssh_scanning.store(false, Ordering::Release);
+        });
 }
 
 /// Starts the embedded dcue visualization HTTP server in a background thread and returns its handle.
@@ -102,8 +132,13 @@ pub fn spawn_web_server(
         cached_snapshot: Mutex::new(initial),
         ssh_entries: Mutex::new(ssh_entries),
         ssh_probes: Mutex::new(initial_probes),
+        ssh_pool: Arc::new(SshPool::new()),
+        ssh_scanning: Arc::new(AtomicBool::new(false)),
         local_mounts,
     });
+    if opts.auto_probe_ssh && std::env::var_os("DCUE_SKIP_AUTO_SSH_PROBE").is_none() {
+        spawn_web_ssh_scan(Arc::clone(&state));
+    }
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
 
@@ -366,6 +401,9 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
             )?;
         }
         "/api/v0/dcue/hosts" => {
+            let include_all = query
+                .split('&')
+                .any(|kv| kv == "all=1" || kv == "all=true");
             let entries = state
                 .ssh_entries
                 .lock()
@@ -376,7 +414,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            let hosts: Vec<SshHostProbe> = entries
+            let mut all_hosts: Vec<SshHostProbe> = entries
                 .iter()
                 .map(|e| {
                     probes_map
@@ -385,12 +423,24 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
                         .unwrap_or_else(|| SshHostProbe::unprobed(e))
                 })
                 .collect();
+            sort_probes(&mut all_hosts);
+            let total_discovered = all_hosts.len();
+            let reachable_count = all_hosts.iter().filter(|p| p.is_reachable()).count();
+            let hosts: Vec<SshHostProbe> = if include_all {
+                all_hosts
+            } else {
+                all_hosts.into_iter().filter(|p| p.is_reachable()).collect()
+            };
+            let scanning = state.ssh_scanning.load(Ordering::Acquire);
             let local_ready = state.ctx.registry_dir.join("policy.toml").is_file();
             let payload = serde_json::json!({
                 "local": {
                     "dcue_ready": local_ready,
                     "mounts": state.local_mounts,
                 },
+                "scanning": scanning,
+                "reachable_count": reachable_count,
+                "total_discovered": total_discovered,
                 "hosts": hosts,
             });
             let bytes = if method == "HEAD" {
@@ -410,22 +460,35 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
             let host_param = query_param(query, "host")
                 .map(percent_decode)
                 .unwrap_or_default();
-            let entries = state
-                .ssh_entries
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let include_all = query
+                .split('&')
+                .any(|kv| kv == "all=1" || kv == "all=true");
             if host_param.is_empty() || host_param == "all" {
-                let probes = probe_ssh_hosts_parallel(&entries, 4);
-                if let Ok(mut guard) = state.ssh_probes.lock() {
-                    for p in &probes {
+                let fresh_entries = discover_ssh_hosts(Some(&state.ctx));
+                if let Ok(mut g) = state.ssh_entries.lock() {
+                    *g = fresh_entries.clone();
+                }
+                let probes = state.ssh_pool.probe_hosts_staged(&fresh_entries, |p| {
+                    if let Ok(mut guard) = state.ssh_probes.lock() {
                         guard.insert(p.alias.clone(), p.clone());
                     }
-                }
+                });
+                let total_discovered = probes.len();
+                let reachable_count = probes.iter().filter(|p| p.is_reachable()).count();
+                let visible: Vec<SshHostProbe> = if include_all {
+                    probes
+                } else {
+                    probes.into_iter().filter(|p| p.is_reachable()).collect()
+                };
                 let bytes = if method == "HEAD" {
                     Vec::new()
                 } else {
-                    serde_json::to_vec(&serde_json::json!({ "hosts": probes }))?
+                    serde_json::to_vec(&serde_json::json!({
+                        "scanning": false,
+                        "reachable_count": reachable_count,
+                        "total_discovered": total_discovered,
+                        "hosts": visible,
+                    }))?
                 };
                 write_response(
                     &mut stream,
@@ -435,17 +498,16 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
                     &bytes,
                 )?;
             } else {
+                let entries = state
+                    .ssh_entries
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let entry = entries
                     .into_iter()
                     .find(|e| e.alias == host_param)
-                    .unwrap_or(SshHostEntry {
-                        alias: host_param.clone(),
-                        hostname: None,
-                        user: None,
-                        port: None,
-                        source: "explicit".to_string(),
-                    });
-                let probe = probe_ssh_host(&entry);
+                    .unwrap_or_else(|| SshHostEntry::simple(&host_param, "explicit"));
+                let probe = state.ssh_pool.probe_host(&entry);
                 if let Ok(mut guard) = state.ssh_probes.lock() {
                     guard.insert(probe.alias.clone(), probe.clone());
                 }
@@ -560,16 +622,27 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
                     .lock()
                     .ok()
                     .and_then(|g| g.get(&host_param).and_then(|p| p.snapshot.clone()));
+                let entry = state
+                    .ssh_entries
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.iter().find(|e| e.alias == host_param).cloned())
+                    .unwrap_or_else(|| SshHostEntry::simple(&host_param, "explicit"));
                 match remote_snap {
-                    Some(snap) => list_remote_dir_lazy(&host_param, &snap, &decoded).map(|entries| {
-                        let total = entries.len();
-                        LazyDirListing {
-                            path: decoded.clone(),
-                            total,
-                            entries,
-                        }
-                    }),
-                    None => Err(anyhow::anyhow!("forbidden_path: remote host not probed or unconfigured")),
+                    Some(snap) => state
+                        .ssh_pool
+                        .list_remote_dir_lazy(&entry, &snap, &decoded)
+                        .map(|entries| {
+                            let total = entries.len();
+                            LazyDirListing {
+                                path: decoded.clone(),
+                                total,
+                                entries,
+                            }
+                        }),
+                    None => Err(anyhow::anyhow!(
+                        "forbidden_path: remote host not probed or unconfigured"
+                    )),
                 }
             } else {
                 list_dir_lazy(&state.ctx, Path::new(&decoded))
@@ -1323,8 +1396,14 @@ __DCUE_BOOTSTRAP__
       if (!res.ok) return;
       const data = await res.json();
       state.localInfo = data.local || { dcue_ready: true, mounts: [] };
-      state.sshHosts = data.hosts || [];
+      state.sshHosts = (data.hosts || []).filter(h => h.state === "dcue_ready" || h.state === "unorganized");
+      const scanBtn = $("btn-scan-ssh");
+      if (scanBtn) scanBtn.textContent = data.scanning ? "Scanning..." : "Scan SSH";
       renderHostStrip();
+      if (data.scanning) {
+        clearTimeout(loadHosts._t);
+        loadHosts._t = setTimeout(() => loadHosts(), 700);
+      }
     } catch (_) {}
   }
 
@@ -1335,10 +1414,12 @@ __DCUE_BOOTSTRAP__
     const localCls = state.activeHost === "local" ? "chip active" : "chip";
     chips.push('<button class="' + localCls + '" data-host="local"><span class="dot" style="background:var(--ok)"></span>local</button>');
     for (const h of state.sshHosts) {
+      if (h.state !== "dcue_ready" && h.state !== "unorganized") continue;
       const cls = state.activeHost === h.alias ? "chip active" : "chip";
-      const col = h.state === "dcue_ready" ? "var(--ok)" : h.state === "unorganized" ? "var(--warn)" : h.state === "unreachable" ? "var(--err)" : "var(--muted)";
+      const col = h.state === "dcue_ready" ? "var(--ok)" : "var(--warn)";
       const licoTag = h.lico_running ? " [Lico]" : "";
-      chips.push('<button class="' + cls + '" data-host="' + esc(h.alias) + '"><span class="dot" style="background:' + col + '"></span>' + esc(h.alias) + licoTag + '</button>');
+      const tip = (h.proxy_jump ? ("via " + h.proxy_jump + " | ") : "") + (h.latency_ms != null ? (h.latency_ms + "ms") : h.state);
+      chips.push('<button class="' + cls + '" data-host="' + esc(h.alias) + '" title="' + esc(tip) + '"><span class="dot" style="background:' + col + '"></span>' + esc(h.alias) + licoTag + '</button>');
     }
     strip.innerHTML = chips.join("");
   }
@@ -2002,15 +2083,19 @@ __DCUE_BOOTSTRAP__
   });
   $("btn-reorganize").addEventListener("click", () => triggerReorganize());
   $("btn-scan-ssh").addEventListener("click", async () => {
-    toast("Scanning SSH hosts...");
+    const scanBtn = $("btn-scan-ssh");
+    if (scanBtn) scanBtn.textContent = "Scanning...";
+    toast("Scanning SSH hosts (direct -> ProxyJump)...");
     try {
       const res = await fetch("/api/v0/dcue/hosts/probe?host=all", { cache: "no-store" });
       const data = await res.json();
-      state.sshHosts = data.hosts || [];
+      state.sshHosts = (data.hosts || []).filter(h => h.state === "dcue_ready" || h.state === "unorganized");
       renderHostStrip();
-      toast("Probed " + state.sshHosts.length + " SSH host(s)");
+      toast("Found " + state.sshHosts.length + " reachable SSH host(s)");
     } catch (err) {
       toast("SSH scan failed: " + err.message);
+    } finally {
+      if (scanBtn) scanBtn.textContent = "Scan SSH";
     }
   });
   $("btn-overview").addEventListener("click", () => { state.selectedFs = null; state.selectedId = null; renderTree(); renderDetail(); });

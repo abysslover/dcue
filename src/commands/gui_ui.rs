@@ -374,24 +374,27 @@ pub(super) fn render_frame<S: DrawSurface>(
         COL_OK,
         HitAction::SelectHost("local".to_string()),
     ) + 5;
-    let scan_lbl = "Scan SSH";
+    let scan_lbl = if st.ssh_scanning {
+        "Scanning..."
+    } else {
+        "Scan SSH"
+    };
     let scan_w = (scan_lbl.len() as i32 * c.char_w()) + 16;
     let scan_x = (width - scan_w - 12).max(200);
+    let reachable_hosts = st.reachable_ssh_probes();
     let mut rendered_hosts = 0usize;
-    for entry in &st.ssh_entries {
-        let probe = st.ssh_probes.get(&entry.alias);
-        let (accent, suffix) = match probe.map(|p| (p.state, p.lico_running)) {
-            Some((HostProbeState::DcueReady, true)) => (COL_OK, "[L]"),
-            Some((HostProbeState::DcueReady, false)) => (COL_OK, ""),
-            Some((HostProbeState::Unorganized, true)) => (COL_WARN, "[L]"),
-            Some((HostProbeState::Unorganized, false)) => (COL_WARN, "*"),
-            Some((HostProbeState::Unreachable, _)) => (COL_ERR, "!"),
+    for probe in &reachable_hosts {
+        let (accent, suffix) = match (probe.state, probe.lico_running) {
+            (HostProbeState::DcueReady, true) => (COL_OK, "[L]"),
+            (HostProbeState::DcueReady, false) => (COL_OK, ""),
+            (HostProbeState::Unorganized, true) => (COL_WARN, "[L]"),
+            (HostProbeState::Unorganized, false) => (COL_WARN, "*"),
             _ => (COL_MUTED, ""),
         };
         let lbl = if suffix.is_empty() {
-            entry.alias.clone()
+            probe.alias.clone()
         } else {
-            format!("{} {}", entry.alias, suffix)
+            format!("{} {}", probe.alias, suffix)
         };
         let est_w = (lbl.len() as i32 * c.char_w()) + 20;
         if hx + est_w > scan_x - 42 {
@@ -401,13 +404,13 @@ pub(super) fn render_frame<S: DrawSurface>(
             hx,
             36,
             &lbl,
-            st.active_host == entry.alias,
+            st.active_host == probe.alias,
             accent,
-            HitAction::SelectHost(entry.alias.clone()),
+            HitAction::SelectHost(probe.alias.clone()),
         ) + 5;
         rendered_hosts += 1;
     }
-    let hidden_hosts = st.ssh_entries.len().saturating_sub(rendered_hosts);
+    let hidden_hosts = reachable_hosts.len().saturating_sub(rendered_hosts);
     if hidden_hosts > 0 && hx + 36 <= scan_x {
         c.text(hx + 2, 51, &format!("+{hidden_hosts}"), COL_MUTED, false, 36);
     }
@@ -415,7 +418,7 @@ pub(super) fn render_frame<S: DrawSurface>(
         scan_x.max(hx + 4),
         36,
         scan_lbl,
-        false,
+        st.ssh_scanning,
         COL_ACCENT,
         HitAction::ScanSsh,
     );

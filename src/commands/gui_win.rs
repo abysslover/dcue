@@ -255,6 +255,8 @@ extern "system" {
     fn EmptyClipboard() -> Bool;
     fn SetClipboardData(format: Uint, mem: Hglobal) -> Hglobal;
     fn CloseClipboard() -> Bool;
+    fn SetTimer(hwnd: Hwnd, id: usize, elapse: Uint, func: *mut c_void) -> usize;
+    fn KillTimer(hwnd: Hwnd, id: usize) -> Bool;
 }
 
 #[link(name = "gdi32")]
@@ -778,7 +780,8 @@ pub fn run_native_win_gui(ctx: RuntimeContext) -> Result<()> {
     };
     enable_dpi_awareness();
 
-    let st = GuiState::new(ctx)?;
+    let mut st = GuiState::new(ctx)?;
+    st.start_ssh_scan_async(false);
 
     let init_dpi = query_dpi_for_window(ptr::null_mut());
     let font_reg = make_font(scale_dim(14, init_dpi), FW_NORMAL);
@@ -890,6 +893,7 @@ pub fn run_native_win_gui(ctx: RuntimeContext) -> Result<()> {
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        let _ = SetTimer(hwnd, 1, 150, ptr::null_mut());
         let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         let _ = UpdateWindow(hwnd);
     }
@@ -935,7 +939,15 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: Uint, wp: Wparam, lp: Lparam
             0
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, 1);
             PostQuitMessage(0);
+            0
+        }
+        0x0113 => {
+            // WM_TIMER: poll non-blocking background SSH host discovery
+            if app.st.poll_ssh_scan() {
+                let _ = InvalidateRect(hwnd, ptr::null(), 0);
+            }
             0
         }
         WM_GETMINMAXINFO => {

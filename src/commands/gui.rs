@@ -1,7 +1,7 @@
 use crate::commands::catalog::{CatalogCounts, CatalogKind};
 use crate::commands::ssh::{
-    discover_ssh_hosts, list_remote_dir_lazy, probe_local_mounts, probe_ssh_host,
-    probe_ssh_hosts_parallel, HostProbeState, RawMountInfo, SshHostEntry, SshHostProbe,
+    discover_ssh_hosts, probe_local_mounts, sort_probes, HostProbeState, RawMountInfo,
+    SshHostEntry, SshHostProbe, SshPool,
 };
 use crate::commands::tree::{
     list_dir_lazy, run_tree, LazyChildEntry, TreeDoctorSummary, TreeItemNode, TreeOptions,
@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc};
+use std::thread;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -289,6 +291,11 @@ pub enum Selection {
     Fs(LazyChildEntry),
 }
 
+pub enum SshScanEvent {
+    Probed(Box<SshHostProbe>),
+    Done { manual: bool },
+}
+
 /// Pure-Rust state machine for the lazy-loading 3-pane tree GUI (shared & unit-testable headless).
 pub struct GuiState {
     pub ctx: RuntimeContext,
@@ -297,6 +304,9 @@ pub struct GuiState {
     pub active_host: String,
     pub ssh_entries: Vec<SshHostEntry>,
     pub ssh_probes: HashMap<String, SshHostProbe>,
+    pub ssh_pool: Arc<SshPool>,
+    pub ssh_scanning: bool,
+    ssh_scan_rx: Option<mpsc::Receiver<SshScanEvent>>,
     pub local_mounts: Vec<RawMountInfo>,
     pub item_by_id: HashMap<String, TreeItemNode>,
     pub kind_filter: Option<CatalogKind>,
@@ -362,6 +372,9 @@ impl GuiState {
             active_host: "local".to_string(),
             ssh_entries,
             ssh_probes,
+            ssh_pool: Arc::new(SshPool::new()),
+            ssh_scanning: false,
+            ssh_scan_rx: None,
             local_mounts,
             item_by_id: HashMap::new(),
             kind_filter: None,
@@ -403,6 +416,125 @@ impl GuiState {
         }
     }
 
+    /// Returns only reachable SSH hosts (hiding unreachable/timed-out/unprobed hosts),
+    /// ordered by active sessions -> dcue_ready -> unorganized -> latency -> alias.
+    pub fn reachable_ssh_probes(&self) -> Vec<SshHostProbe> {
+        let mut out: Vec<SshHostProbe> = self
+            .ssh_probes
+            .values()
+            .filter(|p| p.is_reachable())
+            .cloned()
+            .collect();
+        sort_probes(&mut out);
+        out
+    }
+
+    /// Starts a non-blocking 2-stage Direct -> ProxyJump SSH scan in a background thread
+    /// using the shared persistent `SshPool`.
+    pub fn start_ssh_scan_async(&mut self, manual: bool) {
+        if self.ssh_scanning {
+            return;
+        }
+        if env::var_os("DCUE_SKIP_AUTO_SSH_PROBE").is_some() && !manual {
+            return;
+        }
+        if manual {
+            self.ssh_entries = discover_ssh_hosts(Some(&self.ctx));
+        }
+        if self.ssh_entries.is_empty() {
+            if manual {
+                self.status_toast = Some("No SSH hosts found in ~/.ssh/config".to_string());
+            }
+            return;
+        }
+        let entries = self.ssh_entries.clone();
+        let pool = Arc::clone(&self.ssh_pool);
+        let (tx, rx) = mpsc::channel::<SshScanEvent>();
+        self.ssh_scan_rx = Some(rx);
+        self.ssh_scanning = true;
+        if manual {
+            self.status_toast = Some(format!(
+                "Scanning {} SSH host(s) (direct -> ProxyJump)...",
+                entries.len()
+            ));
+        }
+        let _ = thread::Builder::new()
+            .name("dcue-ssh-scan".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                pool.probe_hosts_staged(&entries, |probe| {
+                    let _ = tx.send(SshScanEvent::Probed(Box::new(probe.clone())));
+                });
+                let _ = tx.send(SshScanEvent::Done { manual });
+            });
+    }
+
+    /// Polls background SSH probe results without blocking; returns `true` if UI should redraw.
+    pub fn poll_ssh_scan(&mut self) -> bool {
+        let mut changed = false;
+        let mut done_manual: Option<bool> = None;
+
+        let mut events = Vec::new();
+        if let Some(ref rx) = self.ssh_scan_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                SshScanEvent::Probed(probe) => {
+                    let probe = *probe;
+                    let reachable = probe.is_reachable();
+                    let alias = probe.alias.clone();
+                    self.ssh_probes.insert(alias.clone(), probe.clone());
+                    if self.active_host == alias {
+                        self.snap = probe.snapshot.clone().unwrap_or_else(|| {
+                            placeholder_remote_snapshot(&probe, &self.local_snap.version)
+                        });
+                        self.index_snapshot();
+                        self.rebuild_rows();
+                        changed = true;
+                    } else if reachable {
+                        changed = true;
+                    }
+                }
+                SshScanEvent::Done { manual } => {
+                    done_manual = Some(manual);
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(manual) = done_manual {
+            self.ssh_scanning = false;
+            self.ssh_scan_rx = None;
+            if manual {
+                let reachable = self.reachable_ssh_probes();
+                let ready = reachable
+                    .iter()
+                    .filter(|p| p.state == HostProbeState::DcueReady)
+                    .count();
+                let unorg = reachable.len().saturating_sub(ready);
+                self.status_toast = Some(format!(
+                    "SSH scan done: {} reachable ({} dcue-ready, {} unorganized)",
+                    reachable.len(),
+                    ready,
+                    unorg
+                ));
+            }
+        }
+
+        changed
+    }
+
+    fn entry_for_alias(&self, alias: &str) -> SshHostEntry {
+        self.ssh_entries
+            .iter()
+            .find(|e| e.alias == alias)
+            .cloned()
+            .unwrap_or_else(|| SshHostEntry::simple(alias, "explicit"))
+    }
+
     pub fn select_host(&mut self, alias: &str) {
         self.active_host = alias.to_string();
         self.selection = Selection::None;
@@ -428,19 +560,8 @@ impl GuiState {
             .get(alias)
             .is_none_or(|p| p.state == HostProbeState::Unprobed);
         if needs_probe {
-            let entry = self
-                .ssh_entries
-                .iter()
-                .find(|e| e.alias == alias)
-                .cloned()
-                .unwrap_or(SshHostEntry {
-                    alias: alias.to_string(),
-                    hostname: None,
-                    user: None,
-                    port: None,
-                    source: "explicit".to_string(),
-                });
-            let probed = probe_ssh_host(&entry);
+            let entry = self.entry_for_alias(alias);
+            let probed = self.ssh_pool.probe_host(&entry);
             self.ssh_probes.insert(alias.to_string(), probed);
         }
 
@@ -465,39 +586,7 @@ impl GuiState {
     }
 
     pub fn scan_ssh(&mut self) {
-        if self.ssh_entries.is_empty() {
-            self.status_toast =
-                Some("No SSH hosts found in ~/.ssh/config or policy.toml".to_string());
-            return;
-        }
-        let probes = probe_ssh_hosts_parallel(&self.ssh_entries, 4);
-        let mut ready = 0usize;
-        let mut unorg = 0usize;
-        for p in probes {
-            match p.state {
-                HostProbeState::DcueReady => ready += 1,
-                HostProbeState::Unorganized => unorg += 1,
-                _ => {}
-            }
-            self.ssh_probes.insert(p.alias.clone(), p);
-        }
-        if self.active_host != "local" {
-            let host = self.active_host.clone();
-            if let Some(probe) = self.ssh_probes.get(&host).cloned() {
-                self.snap = probe
-                    .snapshot
-                    .clone()
-                    .unwrap_or_else(|| placeholder_remote_snapshot(&probe, &self.local_snap.version));
-                self.index_snapshot();
-                self.rebuild_rows();
-            }
-        }
-        self.status_toast = Some(format!(
-            "Scanned {} SSH host(s): {} dcue-ready, {} unorganized",
-            self.ssh_entries.len(),
-            ready,
-            unorg
-        ));
+        self.start_ssh_scan_async(true);
     }
 
     pub fn reorganize_active_host(&mut self) {
@@ -532,19 +621,8 @@ impl GuiState {
     pub fn refresh(&mut self) {
         if self.active_host != "local" {
             let host = self.active_host.clone();
-            let entry = self
-                .ssh_entries
-                .iter()
-                .find(|e| e.alias == host)
-                .cloned()
-                .unwrap_or(SshHostEntry {
-                    alias: host.clone(),
-                    hostname: None,
-                    user: None,
-                    port: None,
-                    source: "explicit".to_string(),
-                });
-            let probed = probe_ssh_host(&entry);
+            let entry = self.entry_for_alias(&host);
+            let probed = self.ssh_pool.probe_host(&entry);
             self.ssh_probes.insert(host.clone(), probed.clone());
             self.snap = probed
                 .snapshot
@@ -694,7 +772,9 @@ impl GuiState {
         } else {
             if !self.lazy_cache.contains_key(dir_path) {
                 let res = if self.active_host != "local" {
-                    list_remote_dir_lazy(&self.active_host, &self.snap, dir_path)
+                    let entry = self.entry_for_alias(&self.active_host);
+                    self.ssh_pool
+                        .list_remote_dir_lazy(&entry, &self.snap, dir_path)
                         .map_err(|e| e.to_string())
                 } else {
                     list_dir_lazy(&self.ctx, Path::new(dir_path))
@@ -2029,6 +2109,7 @@ mod x11 {
         }
 
         let mut st = GuiState::new(ctx)?;
+        st.start_ssh_scan_async(false);
 
         let screen = unsafe { (x11.default_screen)(dpy) };
         let root = unsafe { (x11.root_window)(dpy, screen) };
@@ -2373,6 +2454,10 @@ mod x11 {
                     }
                     _ => {}
                 }
+            }
+
+            if st.poll_ssh_scan() {
+                dirty = true;
             }
 
             if dirty {

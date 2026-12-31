@@ -465,13 +465,7 @@ fn find_target_probe(ctx: Option<&RuntimeContext>, host: &str) -> SshHostProbe {
     let entry = discovered
         .into_iter()
         .find(|e| e.alias == host)
-        .unwrap_or_else(|| crate::commands::ssh::SshHostEntry {
-            alias: host.to_string(),
-            hostname: None,
-            user: None,
-            port: None,
-            source: "explicit".to_string(),
-        });
+        .unwrap_or_else(|| crate::commands::ssh::SshHostEntry::simple(host, "explicit"));
     probe_ssh_host(&entry)
 }
 

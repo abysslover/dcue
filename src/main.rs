@@ -669,11 +669,19 @@ struct SshArgs {
 
 #[derive(Subcommand)]
 enum SshSubcommand {
-    /// List SSH hosts discovered from ~/.ssh/config and policy.toml [remotes]
+    /// List reachable SSH hosts discovered from ~/.ssh/config (hides unreachable hosts by default)
     List {
-        /// Actively probe each SSH host for dcue topology, Lico host, and disk mounts
+        /// Actively probe SSH hosts (enabled by default; kept for compatibility)
         #[arg(long, default_value_t = false)]
         probe: bool,
+
+        /// Skip live SSH probing and show deduplicated ~/.ssh/config entries only
+        #[arg(long, default_value_t = false)]
+        no_probe: bool,
+
+        /// Include unreachable / jump-skipped SSH hosts in output
+        #[arg(long, default_value_t = false)]
+        all: bool,
 
         /// Output JSON
         #[arg(long, default_value_t = false)]
@@ -768,6 +776,7 @@ fn run() -> Result<ExitCode> {
                 bind_host: cli.bind,
                 port: cli.port,
                 open_browser: cli.open,
+                auto_probe_ssh: true,
             },
         )?;
         return Ok(ExitCode::SUCCESS);
@@ -844,20 +853,31 @@ fn run() -> Result<ExitCode> {
         )
         .ok();
         match args.action {
-            SshSubcommand::List { probe, json } => {
+            SshSubcommand::List {
+                probe: _,
+                no_probe,
+                all,
+                json,
+            } => {
                 let entries = discover_ssh_hosts(ctx_opt.as_ref());
-                if probe {
-                    let jobs = cli.jobs.unwrap_or(4);
+                if no_probe {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else {
+                        print_ssh_hosts(&entries, None, all);
+                    }
+                } else {
+                    let jobs = cli.jobs.unwrap_or(6);
                     let probes = probe_ssh_hosts_parallel(&entries, jobs);
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&probes)?);
+                        let visible: Vec<_> = probes
+                            .iter()
+                            .filter(|p| all || p.is_reachable())
+                            .collect();
+                        println!("{}", serde_json::to_string_pretty(&visible)?);
                     } else {
-                        print_ssh_hosts(&entries, Some(&probes));
+                        print_ssh_hosts(&entries, Some(&probes), all);
                     }
-                } else if json {
-                    println!("{}", serde_json::to_string_pretty(&entries)?);
-                } else {
-                    print_ssh_hosts(&entries, None);
                 }
             }
             SshSubcommand::Inspect { host, json } => {
@@ -865,13 +885,7 @@ fn run() -> Result<ExitCode> {
                 let entry = entries
                     .into_iter()
                     .find(|e| e.alias == host)
-                    .unwrap_or(SshHostEntry {
-                        alias: host,
-                        hostname: None,
-                        user: None,
-                        port: None,
-                        source: "explicit".to_string(),
-                    });
+                    .unwrap_or_else(|| SshHostEntry::simple(&host, "explicit"));
                 let probe = probe_ssh_host(&entry);
                 if json {
                     println!("{}", serde_json::to_string_pretty(&probe)?);
@@ -1304,6 +1318,7 @@ fn run() -> Result<ExitCode> {
                     bind_host: args.bind,
                     port: args.port,
                     open_browser: args.open,
+                    auto_probe_ssh: true,
                 },
             )?;
             Ok(ExitCode::SUCCESS)

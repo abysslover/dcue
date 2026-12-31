@@ -318,6 +318,7 @@ fn web_server_serves_ui_health_tree_doctor_and_static_html_safely() {
             bind_host: "127.0.0.1".to_string(),
             port: 0,
             open_browser: false,
+            auto_probe_ssh: false,
         },
     )
     .unwrap();
@@ -412,6 +413,7 @@ fn lazy_dir_listing_and_gui_state_expand_on_demand_and_block_restricted_paths() 
             bind_host: "127.0.0.1".to_string(),
             port: 0,
             open_browser: false,
+            auto_probe_ssh: false,
         },
     )
     .unwrap();
@@ -607,19 +609,22 @@ DIRS_END
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].mount_point, "/workspace");
 
-    // 8. Web API exposes /api/v0/dcue/hosts and POST /api/v0/dcue/worker/start (dry_run)
+    // 8. Web API exposes /api/v0/dcue/hosts (reachable-only by default) and POST /api/v0/dcue/worker/start (dry_run)
     let srv = spawn_web_server(
         fx.ctx.clone(),
         &WebServerOptions {
             bind_host: "127.0.0.1".to_string(),
             port: 0,
             open_browser: false,
+            auto_probe_ssh: false,
         },
     )
     .unwrap();
     let (h_hosts, b_hosts) = http_request(srv.port, "GET", "/api/v0/dcue/hosts");
     assert!(h_hosts.starts_with("HTTP/1.1 200 OK"), "{}", h_hosts);
     assert!(b_hosts.contains("\"local\""));
+    assert!(b_hosts.contains("\"scanning\""));
+    assert!(b_hosts.contains("\"reachable_count\":0"));
 
     let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
     let payload = r#"{"host":"local","dry_run":true}"#;
@@ -636,6 +641,109 @@ DIRS_END
     assert!(raw_post.contains("\"dry_run\":true"));
     assert!(raw_post.contains("reorganize-plan.md"));
     srv.stop();
+}
+
+#[test]
+fn ssh_filtering_dedups_x11_handles_proxyjump_and_hides_unreachable_hosts() {
+    use dcue::commands::gui::GuiState;
+    use dcue::commands::ssh::{
+        encode_posix_octal, extract_ssh_session, find_dead_jump_hop, parse_df_mounts,
+        parse_ssh_config, resolve_active_session_alias, HostProbeState, SshHostEntry, SshHostProbe,
+    };
+    use std::collections::HashMap;
+
+    let cfg = r#"
+Host bastion
+    HostName 10.10.0.1
+    User ops
+
+Host compute-01 compute-01-alt
+    HostName 10.10.1.11
+    User ops
+    ProxyJump bastion
+
+Host gpu-main
+    HostName 10.10.0.50
+    User ops
+
+Host gpu-main-x11
+    HostName 10.10.0.50
+    User ops
+    ForwardX11 yes
+
+Host localhost
+    HostName 127.0.0.1
+"#;
+    let hosts = parse_ssh_config(cfg);
+    // Deduplicates compute-01-alt & gpu-main-x11, skips localhost
+    let aliases: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+    assert_eq!(aliases, vec!["bastion", "compute-01", "gpu-main"]);
+    assert_eq!(hosts[1].proxy_jump.as_deref(), Some("bastion"));
+    assert!(hosts[1].uses_proxy());
+    assert!(!hosts[2].uses_proxy());
+
+    // Dead jump host short-circuits ProxyJump children without waiting for timeouts
+    let mut direct_map = HashMap::new();
+    direct_map.insert("bastion".to_string(), false);
+    assert_eq!(
+        find_dead_jump_hop(&hosts[1], &direct_map).as_deref(),
+        Some("bastion")
+    );
+    direct_map.insert("bastion".to_string(), true);
+    assert_eq!(find_dead_jump_hop(&hosts[1], &direct_map), None);
+
+    // Active SSH client session with `-J bastion ops@10.10.1.11` matches `compute-01`
+    let argv: Vec<String> = ["ssh", "-J", "bastion", "ops@10.10.1.11"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let sess = extract_ssh_session(&argv).expect("should extract ssh session");
+    assert_eq!(sess.host, "10.10.1.11");
+    assert_eq!(sess.jump_host.as_deref(), Some("bastion"));
+    assert_eq!(
+        resolve_active_session_alias(&sess, &hosts).as_deref(),
+        Some("compute-01")
+    );
+
+    // Own pooled loop is ignored by active SSH scanner
+    let self_argv: Vec<String> = ["ssh", "gpu-main", "sh -c '# DCUE_SSH_POOL_LOOP'"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert!(extract_ssh_session(&self_argv).is_none());
+
+    // Octal encoding safely escapes spaces and special characters for POSIX printf %b
+    assert_eq!(encode_posix_octal("/a b"), "\\0057\\0141\\0040\\0142");
+
+    // df -k -P multiplies 1024-blocks to bytes accurately (portable Linux + macOS)
+    let mac_df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                  /dev/disk3s1 1048576 524288 524288 50% /\n";
+    let parsed_k = parse_df_mounts(mac_df);
+    assert_eq!(parsed_k.len(), 1);
+    assert_eq!(parsed_k[0].total_bytes, 1048576 * 1024);
+
+    // GUI reachable_ssh_probes hides Unreachable & Unprobed hosts
+    let fx = VizFixture::new();
+    let mut st = GuiState::new(fx.ctx.clone()).unwrap();
+    st.ssh_probes.clear();
+    let mut p_ok = SshHostProbe::unprobed(&SshHostEntry::simple("gpu-main", "ssh_config"));
+    p_ok.state = HostProbeState::DcueReady;
+    p_ok.latency_ms = Some(15);
+    let mut p_unorg = SshHostProbe::unprobed(&SshHostEntry::simple("compute-01", "ssh_config"));
+    p_unorg.state = HostProbeState::Unorganized;
+    p_unorg.latency_ms = Some(200);
+    let mut p_dead = SshHostProbe::unprobed(&SshHostEntry::simple("dead-box", "ssh_config"));
+    p_dead.state = HostProbeState::Unreachable;
+    let p_unprobed = SshHostProbe::unprobed(&SshHostEntry::simple("unprobed-box", "ssh_config"));
+
+    st.ssh_probes.insert(p_ok.alias.clone(), p_ok);
+    st.ssh_probes.insert(p_unorg.alias.clone(), p_unorg);
+    st.ssh_probes.insert(p_dead.alias.clone(), p_dead);
+    st.ssh_probes.insert(p_unprobed.alias.clone(), p_unprobed);
+
+    let visible = st.reachable_ssh_probes();
+    let visible_names: Vec<&str> = visible.iter().map(|p| p.alias.as_str()).collect();
+    assert_eq!(visible_names, vec!["gpu-main", "compute-01"]);
 }
 
 #[test]
