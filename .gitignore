@@ -1,0 +1,9 @@
+/target/
+/xtask/target/
+/dist/
+/private/
+/node_modules/
+/start_agent.sh
+/.lico/
+.DS_Store
+*.log

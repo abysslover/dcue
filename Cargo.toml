@@ -1,0 +1,45 @@
+[package]
+name = "dcue"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+description = "Data + Directory + Discipline CUE: pure-Rust CLI for opinionated workspace rails, local catalog, repo hygiene, and component verification"
+repository = "https://github.com/abysslover/dcue"
+default-run = "dcue"
+
+[lib]
+name = "dcue"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "dcue"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+debug = false
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
