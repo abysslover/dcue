@@ -8,8 +8,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
@@ -945,7 +958,7 @@ fn create_or_replace_symlink(target: &Path, link: &Path) -> Result<()> {
     if fs::symlink_metadata(&tmp_link).is_ok() {
         let _ = fs::remove_file(&tmp_link);
     }
-    symlink(target, &tmp_link).with_context(|| {
+    create_path_symlink(target, &tmp_link).with_context(|| {
         format!(
             "failed to create temp symlink {} -> {}",
             tmp_link.display(),

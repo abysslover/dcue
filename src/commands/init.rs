@@ -10,8 +10,21 @@ use crate::schema::{
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct InitOptions {
@@ -314,7 +327,7 @@ pub fn ensure_symlink(link_path: &Path, target: &Path) -> Result<()> {
             );
         }
     }
-    symlink(target, link_path).with_context(|| {
+    create_path_symlink(target, link_path).with_context(|| {
         format!(
             "failed to create symlink {} -> {}",
             link_path.display(),

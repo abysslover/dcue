@@ -1089,11 +1089,26 @@ __DCUE_BOOTSTRAP__
           state.collapsedCats.add(d.name + "/" + c.name);
         }
         for (const it of c.items) {
+          it.tags = it.tags || [];
+          it.linked_workspaces = it.linked_workspaces || [];
+          it.linked_repos = it.linked_repos || [];
+          it.linked_components = it.linked_components || [];
+          it.health_notes = it.health_notes || [];
           state.itemById.set(it.id, it);
         }
       }
     }
     state.catsInitialized = true;
+    const params = new URLSearchParams(window.location.search || "");
+    const initialSelect = params.get("select");
+    if (!state.selectedId && initialSelect && state.itemById.has(initialSelect)) {
+      state.selectedId = initialSelect;
+      const target = state.itemById.get(initialSelect);
+      if (target) {
+        state.collapsedDomains.delete(target.domain);
+        state.collapsedCats.delete(target.domain + "/" + target.category);
+      }
+    }
     if (state.selectedId && !state.itemById.has(state.selectedId)) {
       state.selectedId = null;
     }
@@ -1101,6 +1116,10 @@ __DCUE_BOOTSTRAP__
     renderKindChips();
     renderTree();
     renderDetail();
+    const initialExpand = params.get("expand");
+    if (initialExpand && !state.expandedPaths.has(initialExpand)) {
+      toggleLazyDir(initialExpand);
+    }
   }
 
   async function toggleLazyDir(dirPath) {

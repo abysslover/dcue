@@ -23,8 +23,8 @@ fn public_repository_contains_zero_private_workstation_strings_or_middle_dots() 
         concat!("/ssd", "2"),
     ];
     let forbidden_exact: [&str; 2] = [
-        concat!("/data/", "code"),
-        concat!("/data/", "shared/registry"),
+        concat!("/", "data", "/code"),
+        concat!("/", "data", "/shared/registry"),
     ];
 
     let mut violations = Vec::new();
