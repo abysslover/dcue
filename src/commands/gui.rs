@@ -557,6 +557,14 @@ mod x11 {
     type Atom = c_ulong;
     type Font = c_ulong;
     type KeySym = c_ulong;
+    type Visual = c_void;
+    type CairoSurface = c_void;
+    type CairoCtx = c_void;
+    type PangoLayout = c_void;
+    type PangoFontDesc = c_void;
+
+    const PANGO_SCALE: c_int = 1024;
+    const PANGO_ELLIPSIZE_END: c_int = 3;
 
     extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -651,6 +659,7 @@ mod x11 {
     type FnXDefaultScreen = unsafe extern "C" fn(*mut Display) -> c_int;
     type FnXRootWindow = unsafe extern "C" fn(*mut Display, c_int) -> Window;
     type FnXDefaultDepth = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
+    type FnXDefaultVisual = unsafe extern "C" fn(*mut Display, c_int) -> *mut Visual;
     type FnXCreateSimpleWindow = unsafe extern "C" fn(
         *mut Display,
         Window,
@@ -709,6 +718,216 @@ mod x11 {
     type FnXSetFont = unsafe extern "C" fn(*mut Display, GC, Font) -> c_int;
     type FnXLookupKeysym = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> KeySym;
 
+    // Optional Pango + Cairo dynamic FFI for crisp anti-aliased UTF-8 / Korean / CJK rendering
+    type FnCairoXlibSurfaceCreate = unsafe extern "C" fn(
+        *mut Display,
+        Drawable,
+        *mut Visual,
+        c_int,
+        c_int,
+    ) -> *mut CairoSurface;
+    type FnCairoSurfaceDestroy = unsafe extern "C" fn(*mut CairoSurface);
+    type FnCairoSurfaceFlush = unsafe extern "C" fn(*mut CairoSurface);
+    type FnCairoCreate = unsafe extern "C" fn(*mut CairoSurface) -> *mut CairoCtx;
+    type FnCairoDestroy = unsafe extern "C" fn(*mut CairoCtx);
+    type FnCairoSetSourceRgb = unsafe extern "C" fn(*mut CairoCtx, f64, f64, f64);
+    type FnCairoSetLineWidth = unsafe extern "C" fn(*mut CairoCtx, f64);
+    type FnCairoRectangle = unsafe extern "C" fn(*mut CairoCtx, f64, f64, f64, f64);
+    type FnCairoFill = unsafe extern "C" fn(*mut CairoCtx);
+    type FnCairoStroke = unsafe extern "C" fn(*mut CairoCtx);
+    type FnCairoMoveTo = unsafe extern "C" fn(*mut CairoCtx, f64, f64);
+    type FnCairoLineTo = unsafe extern "C" fn(*mut CairoCtx, f64, f64);
+    type FnCairoSave = unsafe extern "C" fn(*mut CairoCtx);
+    type FnCairoRestore = unsafe extern "C" fn(*mut CairoCtx);
+    type FnCairoClip = unsafe extern "C" fn(*mut CairoCtx);
+    type FnPangoCairoCreateLayout = unsafe extern "C" fn(*mut CairoCtx) -> *mut PangoLayout;
+    type FnPangoCairoShowLayout = unsafe extern "C" fn(*mut CairoCtx, *mut PangoLayout);
+    type FnPangoFontDescFromString = unsafe extern "C" fn(*const c_char) -> *mut PangoFontDesc;
+    type FnPangoFontDescFree = unsafe extern "C" fn(*mut PangoFontDesc);
+    type FnPangoLayoutSetFontDesc =
+        unsafe extern "C" fn(*mut PangoLayout, *const PangoFontDesc);
+    type FnPangoLayoutSetText =
+        unsafe extern "C" fn(*mut PangoLayout, *const c_char, c_int);
+    type FnPangoLayoutSetWidth = unsafe extern "C" fn(*mut PangoLayout, c_int);
+    type FnPangoLayoutSetEllipsize = unsafe extern "C" fn(*mut PangoLayout, c_int);
+    type FnGObjectUnref = unsafe extern "C" fn(*mut c_void);
+
+    struct PangoCairoLib {
+        cairo_h: *mut c_void,
+        pango_h: *mut c_void,
+        pangocairo_h: *mut c_void,
+        gobject_h: *mut c_void,
+        xlib_surface_create: FnCairoXlibSurfaceCreate,
+        surface_destroy: FnCairoSurfaceDestroy,
+        surface_flush: FnCairoSurfaceFlush,
+        create: FnCairoCreate,
+        destroy: FnCairoDestroy,
+        set_source_rgb: FnCairoSetSourceRgb,
+        set_line_width: FnCairoSetLineWidth,
+        rectangle: FnCairoRectangle,
+        fill: FnCairoFill,
+        stroke: FnCairoStroke,
+        move_to: FnCairoMoveTo,
+        line_to: FnCairoLineTo,
+        save: FnCairoSave,
+        restore: FnCairoRestore,
+        clip: FnCairoClip,
+        create_layout: FnPangoCairoCreateLayout,
+        show_layout: FnPangoCairoShowLayout,
+        font_desc_from_string: FnPangoFontDescFromString,
+        font_desc_free: FnPangoFontDescFree,
+        layout_set_font_desc: FnPangoLayoutSetFontDesc,
+        layout_set_text: FnPangoLayoutSetText,
+        layout_set_width: FnPangoLayoutSetWidth,
+        layout_set_ellipsize: FnPangoLayoutSetEllipsize,
+        g_object_unref: FnGObjectUnref,
+    }
+
+    impl Drop for PangoCairoLib {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.pangocairo_h.is_null() {
+                    let _ = dlclose(self.pangocairo_h);
+                }
+                if !self.pango_h.is_null() {
+                    let _ = dlclose(self.pango_h);
+                }
+                if !self.cairo_h.is_null() {
+                    let _ = dlclose(self.cairo_h);
+                }
+                if !self.gobject_h.is_null() {
+                    let _ = dlclose(self.gobject_h);
+                }
+            }
+        }
+    }
+
+    impl PangoCairoLib {
+        fn open() -> Option<Self> {
+            unsafe {
+                let cairo_h = dlopen(c"libcairo.so.2".as_ptr(), RTLD_LAZY);
+                let pango_h = dlopen(c"libpango-1.0.so.0".as_ptr(), RTLD_LAZY);
+                let pangocairo_h = dlopen(c"libpangocairo-1.0.so.0".as_ptr(), RTLD_LAZY);
+                let gobject_h = dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY);
+                if cairo_h.is_null()
+                    || pango_h.is_null()
+                    || pangocairo_h.is_null()
+                    || gobject_h.is_null()
+                {
+                    if !pangocairo_h.is_null() {
+                        let _ = dlclose(pangocairo_h);
+                    }
+                    if !pango_h.is_null() {
+                        let _ = dlclose(pango_h);
+                    }
+                    if !cairo_h.is_null() {
+                        let _ = dlclose(cairo_h);
+                    }
+                    if !gobject_h.is_null() {
+                        let _ = dlclose(gobject_h);
+                    }
+                    return None;
+                }
+                Some(Self {
+                    cairo_h,
+                    pango_h,
+                    pangocairo_h,
+                    gobject_h,
+                    xlib_surface_create: sym(cairo_h, b"cairo_xlib_surface_create\0")?,
+                    surface_destroy: sym(cairo_h, b"cairo_surface_destroy\0")?,
+                    surface_flush: sym(cairo_h, b"cairo_surface_flush\0")?,
+                    create: sym(cairo_h, b"cairo_create\0")?,
+                    destroy: sym(cairo_h, b"cairo_destroy\0")?,
+                    set_source_rgb: sym(cairo_h, b"cairo_set_source_rgb\0")?,
+                    set_line_width: sym(cairo_h, b"cairo_set_line_width\0")?,
+                    rectangle: sym(cairo_h, b"cairo_rectangle\0")?,
+                    fill: sym(cairo_h, b"cairo_fill\0")?,
+                    stroke: sym(cairo_h, b"cairo_stroke\0")?,
+                    move_to: sym(cairo_h, b"cairo_move_to\0")?,
+                    line_to: sym(cairo_h, b"cairo_line_to\0")?,
+                    save: sym(cairo_h, b"cairo_save\0")?,
+                    restore: sym(cairo_h, b"cairo_restore\0")?,
+                    clip: sym(cairo_h, b"cairo_clip\0")?,
+                    create_layout: sym(pangocairo_h, b"pango_cairo_create_layout\0")?,
+                    show_layout: sym(pangocairo_h, b"pango_cairo_show_layout\0")?,
+                    font_desc_from_string: sym(pango_h, b"pango_font_description_from_string\0")?,
+                    font_desc_free: sym(pango_h, b"pango_font_description_free\0")?,
+                    layout_set_font_desc: sym(
+                        pango_h,
+                        b"pango_layout_set_font_description\0",
+                    )?,
+                    layout_set_text: sym(pango_h, b"pango_layout_set_text\0")?,
+                    layout_set_width: sym(pango_h, b"pango_layout_set_width\0")?,
+                    layout_set_ellipsize: sym(pango_h, b"pango_layout_set_ellipsize\0")?,
+                    g_object_unref: sym(gobject_h, b"g_object_unref\0")?,
+                })
+            }
+        }
+    }
+
+    struct CairoTarget<'a> {
+        pc: &'a PangoCairoLib,
+        surface: *mut CairoSurface,
+        cr: *mut CairoCtx,
+        font_reg: *mut PangoFontDesc,
+        font_bold: *mut PangoFontDesc,
+    }
+
+    impl<'a> CairoTarget<'a> {
+        unsafe fn new(
+            pc: &'a PangoCairoLib,
+            dpy: *mut Display,
+            drawable: Drawable,
+            visual: *mut Visual,
+            width: i32,
+            height: i32,
+        ) -> Option<Self> {
+            let surface = (pc.xlib_surface_create)(dpy, drawable, visual, width, height);
+            if surface.is_null() {
+                return None;
+            }
+            let cr = (pc.create)(surface);
+            if cr.is_null() {
+                (pc.surface_destroy)(surface);
+                return None;
+            }
+            let font_reg = (pc.font_desc_from_string)(c"Monospace 9.5".as_ptr());
+            let font_bold = (pc.font_desc_from_string)(c"Monospace Bold 9.5".as_ptr());
+            Some(Self {
+                pc,
+                surface,
+                cr,
+                font_reg,
+                font_bold,
+            })
+        }
+
+        fn flush(&self) {
+            unsafe {
+                (self.pc.surface_flush)(self.surface);
+            }
+        }
+    }
+
+    impl<'a> Drop for CairoTarget<'a> {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.font_reg.is_null() {
+                    (self.pc.font_desc_free)(self.font_reg);
+                }
+                if !self.font_bold.is_null() {
+                    (self.pc.font_desc_free)(self.font_bold);
+                }
+                if !self.cr.is_null() {
+                    (self.pc.destroy)(self.cr);
+                }
+                if !self.surface.is_null() {
+                    (self.pc.surface_destroy)(self.surface);
+                }
+            }
+        }
+    }
+
     struct X11Lib {
         handle: *mut c_void,
         open_display: FnXOpenDisplay,
@@ -716,6 +935,7 @@ mod x11 {
         default_screen: FnXDefaultScreen,
         root_window: FnXRootWindow,
         default_depth: FnXDefaultDepth,
+        default_visual: FnXDefaultVisual,
         create_simple_window: FnXCreateSimpleWindow,
         destroy_window: FnXDestroyWindow,
         store_name: FnXStoreName,
@@ -781,6 +1001,7 @@ mod x11 {
                     default_screen: sym(handle, b"XDefaultScreen\0")?,
                     root_window: sym(handle, b"XRootWindow\0")?,
                     default_depth: sym(handle, b"XDefaultDepth\0")?,
+                    default_visual: sym(handle, b"XDefaultVisual\0")?,
                     create_simple_window: sym(handle, b"XCreateSimpleWindow\0")?,
                     destroy_window: sym(handle, b"XDestroyWindow\0")?,
                     store_name: sym(handle, b"XStoreName\0")?,
@@ -877,12 +1098,30 @@ mod x11 {
         font_reg: Font,
         font_bold: Font,
         char_w: i32,
+        cairo: Option<&'a CairoTarget<'a>>,
         hits: Vec<HitBox>,
+    }
+
+    fn rgb_f64(rgb: u32) -> (f64, f64, f64) {
+        (
+            ((rgb >> 16) & 0xff) as f64 / 255.0,
+            ((rgb >> 8) & 0xff) as f64 / 255.0,
+            (rgb & 0xff) as f64 / 255.0,
+        )
     }
 
     impl<'a> Canvas<'a> {
         fn fill_rect(&self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
             if w <= 0 || h <= 0 {
+                return;
+            }
+            if let Some(ct) = self.cairo {
+                let (r, g, b) = rgb_f64(rgb);
+                unsafe {
+                    (ct.pc.set_source_rgb)(ct.cr, r, g, b);
+                    (ct.pc.rectangle)(ct.cr, x as f64, y as f64, w as f64, h as f64);
+                    (ct.pc.fill)(ct.cr);
+                }
                 return;
             }
             unsafe {
@@ -903,6 +1142,22 @@ mod x11 {
             if w <= 1 || h <= 1 {
                 return;
             }
+            if let Some(ct) = self.cairo {
+                let (r, g, b) = rgb_f64(rgb);
+                unsafe {
+                    (ct.pc.set_source_rgb)(ct.cr, r, g, b);
+                    (ct.pc.set_line_width)(ct.cr, 1.0);
+                    (ct.pc.rectangle)(
+                        ct.cr,
+                        x as f64 + 0.5,
+                        y as f64 + 0.5,
+                        (w - 1) as f64,
+                        (h - 1) as f64,
+                    );
+                    (ct.pc.stroke)(ct.cr);
+                }
+                return;
+            }
             unsafe {
                 (self.x11.set_foreground)(self.dpy, self.gc, rgb as c_ulong);
                 (self.x11.draw_rectangle)(
@@ -918,6 +1173,17 @@ mod x11 {
         }
 
         fn line(&self, x1: i32, y1: i32, x2: i32, y2: i32, rgb: u32) {
+            if let Some(ct) = self.cairo {
+                let (r, g, b) = rgb_f64(rgb);
+                unsafe {
+                    (ct.pc.set_source_rgb)(ct.cr, r, g, b);
+                    (ct.pc.set_line_width)(ct.cr, 1.2);
+                    (ct.pc.move_to)(ct.cr, x1 as f64 + 0.5, y1 as f64 + 0.5);
+                    (ct.pc.line_to)(ct.cr, x2 as f64 + 0.5, y2 as f64 + 0.5);
+                    (ct.pc.stroke)(ct.cr);
+                }
+                return;
+            }
             unsafe {
                 (self.x11.set_foreground)(self.dpy, self.gc, rgb as c_ulong);
                 (self.x11.draw_line)(self.dpy, self.buf, self.gc, x1, y1, x2, y2);
@@ -928,6 +1194,49 @@ mod x11 {
             if max_px <= 0 || s.is_empty() {
                 return;
             }
+            if let Some(ct) = self.cairo {
+                let clean: String = s
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect();
+                let (r, g, b) = rgb_f64(rgb);
+                unsafe {
+                    let layout = (ct.pc.create_layout)(ct.cr);
+                    if !layout.is_null() {
+                        let fd = if bold && !ct.font_bold.is_null() {
+                            ct.font_bold
+                        } else {
+                            ct.font_reg
+                        };
+                        if !fd.is_null() {
+                            (ct.pc.layout_set_font_desc)(layout, fd);
+                        }
+                        (ct.pc.layout_set_width)(layout, max_px.saturating_mul(PANGO_SCALE));
+                        (ct.pc.layout_set_ellipsize)(layout, PANGO_ELLIPSIZE_END);
+                        (ct.pc.layout_set_text)(
+                            layout,
+                            clean.as_ptr() as *const c_char,
+                            clean.len() as c_int,
+                        );
+                        (ct.pc.save)(ct.cr);
+                        (ct.pc.rectangle)(
+                            ct.cr,
+                            x as f64,
+                            (y - 14) as f64,
+                            max_px as f64,
+                            20.0,
+                        );
+                        (ct.pc.clip)(ct.cr);
+                        (ct.pc.set_source_rgb)(ct.cr, r, g, b);
+                        (ct.pc.move_to)(ct.cr, x as f64, (y - 13) as f64);
+                        (ct.pc.show_layout)(ct.cr, layout);
+                        (ct.pc.restore)(ct.cr);
+                        (ct.pc.g_object_unref)(layout);
+                        return;
+                    }
+                }
+            }
+            // Fallback: ASCII-only X11 core font when Pango/Cairo are unavailable
             let max_chars = (max_px / self.char_w.max(1)).max(1) as usize;
             let ascii: String = s
                 .chars()
@@ -1728,6 +2037,8 @@ mod x11 {
         let screen = unsafe { (x11.default_screen)(dpy) };
         let root = unsafe { (x11.root_window)(dpy, screen) };
         let depth = unsafe { (x11.default_depth)(dpy, screen) };
+        let visual = unsafe { (x11.default_visual)(dpy, screen) };
+        let pango_cairo = PangoCairoLib::open();
 
         let mut width: i32 = 1200;
         let mut height: i32 = 760;
@@ -1786,6 +2097,9 @@ mod x11 {
         let mut backbuf = unsafe {
             (x11.create_pixmap)(dpy, win, width as c_uint, height as c_uint, depth as c_uint)
         };
+        let mut cairo_target = pango_cairo
+            .as_ref()
+            .and_then(|pc| unsafe { CairoTarget::new(pc, dpy, backbuf, visual, width, height) });
         let mut hits: Vec<HitBox> = Vec::new();
         let mut dirty = true;
         let mut running = true;
@@ -1808,6 +2122,8 @@ mod x11 {
                         if nw != width || nh != height {
                             width = nw;
                             height = nh;
+                            // Drop Cairo surface before freeing the underlying X11 Pixmap
+                            drop(cairo_target.take());
                             unsafe {
                                 (x11.free_pixmap)(dpy, backbuf);
                                 backbuf = (x11.create_pixmap)(
@@ -1818,6 +2134,9 @@ mod x11 {
                                     depth as c_uint,
                                 );
                             }
+                            cairo_target = pango_cairo.as_ref().and_then(|pc| unsafe {
+                                CairoTarget::new(pc, dpy, backbuf, visual, width, height)
+                            });
                             dirty = true;
                         }
                     }
@@ -1979,9 +2298,13 @@ mod x11 {
                     font_reg,
                     font_bold,
                     char_w: 8,
+                    cairo: cairo_target.as_ref(),
                     hits: Vec::new(),
                 };
                 render_frame(&mut canvas, &st, width, height);
+                if let Some(ref ct) = cairo_target {
+                    ct.flush();
+                }
                 hits = canvas.hits;
                 unsafe {
                     (x11.copy_area)(
@@ -2004,6 +2327,7 @@ mod x11 {
             }
         }
 
+        drop(cairo_target);
         unsafe {
             (x11.free_pixmap)(dpy, backbuf);
             if font_reg != 0 {
