@@ -164,20 +164,25 @@ fn try_open_browser(url: &str) -> Result<()> {
                 return Ok(());
             }
         }
+        bail!("no desktop browser opener available")
     }
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("open").arg(url).spawn();
-        return Ok(());
+        Ok(())
     }
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
             .spawn();
-        return Ok(());
+        Ok(())
     }
-    bail!("no desktop browser opener available")
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = url;
+        bail!("no desktop browser opener available")
+    }
 }
 
 fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()> {
