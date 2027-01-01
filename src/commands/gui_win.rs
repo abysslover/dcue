@@ -1163,8 +1163,8 @@ pub(super) fn render_offscreen_dib(
     scale: f64,
     out_pixels: &mut Vec<u32>,
 ) -> Option<Vec<HitBox>> {
-    let pw = phys_w.clamp(1, 8192) as i32;
-    let ph = phys_h.clamp(1, 8192) as i32;
+    let pw = phys_w.clamp(1, 4096) as i32;
+    let ph = phys_h.clamp(1, 4096) as i32;
     let s = if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.25, 4.0)
     } else {

@@ -2,7 +2,7 @@ use dcue::commands::gui::embed::{
     decode_rle_payload, encode_rle_payload, render_software_frame, write_frame_auto,
     write_json_event, KIND_JSON_EVENT, KIND_RAW_FRAME, KIND_RLE_FRAME, LCEM_MAGIC, LCEM_VERSION,
 };
-use dcue::commands::gui::{GuiState, ThemePalette};
+use dcue::commands::gui::{FlatRow, GuiState, ThemePalette};
 use dcue::registry::RuntimeContext;
 use std::fs;
 use std::io::{Read, Write};
@@ -316,4 +316,74 @@ fn embed_binary_exits_cleanly_on_stdin_eof() {
 
     let status = child.wait().expect("wait on EOF");
     assert!(status.success(), "dcue --embed should exit 0 on stdin EOF");
+}
+
+#[test]
+fn gui_state_starts_with_all_domains_and_categories_collapsed() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_test_ctx(&tmp);
+    let proj_dir = tmp.path().join("code_repo");
+    fs::create_dir_all(&proj_dir).unwrap();
+    // Write a minimal catalog.json with 2 domains and 2 categories
+    let catalog = dcue::commands::catalog::CatalogDocument {
+        schema_version: 1,
+        generated_at: "2027-01-01T00:00:00Z".to_string(),
+        warm_root: tmp.path().join("warm").to_string_lossy().to_string(),
+        hot_root: tmp.path().join("hot").to_string_lossy().to_string(),
+        registry_dir: ctx.registry_dir.to_string_lossy().to_string(),
+        counts: dcue::commands::catalog::CatalogCounts {
+            total: 2,
+            code: 2,
+            ..Default::default()
+        },
+        storage_slots: Vec::new(),
+        entries: vec![
+            dcue::commands::catalog::CatalogEntry {
+                id: "code:alpha/apps/demo-a".to_string(),
+                kind: dcue::commands::catalog::CatalogKind::Code,
+                domain: "alpha".to_string(),
+                category: "apps".to_string(),
+                name: "demo-a".to_string(),
+                primary_path: proj_dir.to_string_lossy().to_string(),
+                hot_path: None,
+                warm_path: None,
+                code_path: None,
+                is_git: false,
+                summary: "Demo A".to_string(),
+                tags: Vec::new(),
+            },
+            dcue::commands::catalog::CatalogEntry {
+                id: "code:beta/tools/demo-b".to_string(),
+                kind: dcue::commands::catalog::CatalogKind::Code,
+                domain: "beta".to_string(),
+                category: "tools".to_string(),
+                name: "demo-b".to_string(),
+                primary_path: proj_dir.to_string_lossy().to_string(),
+                hot_path: None,
+                warm_path: None,
+                code_path: None,
+                is_git: false,
+                summary: "Demo B".to_string(),
+                tags: Vec::new(),
+            },
+        ],
+    };
+    fs::write(
+        ctx.registry_dir.join("catalog.json"),
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
+
+    let st = GuiState::new(ctx).unwrap();
+    assert!(st.expanded_domains.is_empty());
+    assert!(st.expanded_cats.is_empty());
+    assert!(st.expanded_paths.is_empty());
+    assert_eq!(st.rows.len(), 2, "only top-level collapsed domains should appear initially");
+    for row in &st.rows {
+        assert!(
+            matches!(row, FlatRow::Domain { expanded: false, .. }),
+            "expected collapsed Domain row on startup, got {:?}",
+            row
+        );
+    }
 }

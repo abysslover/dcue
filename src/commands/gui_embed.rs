@@ -106,8 +106,10 @@ fn default_left_button() -> String {
     "left".to_string()
 }
 
+pub const MAX_EMBED_DIM: u32 = 4096;
+
 pub fn clamp_dims(w: u32, h: u32) -> (u32, u32) {
-    (w.clamp(1, 8192), h.clamp(1, 8192))
+    (w.clamp(1, MAX_EMBED_DIM), h.clamp(1, MAX_EMBED_DIM))
 }
 
 pub fn clamp_scale(scale: f64) -> f64 {
@@ -1191,6 +1193,20 @@ fn handle_host_msg<W: Write>(
 
 /// Runs `dcue` in Lico Embedded Tab Protocol v1 mode (`--embed`).
 pub fn run_embed_gui(ctx: RuntimeContext, opts: EmbedOptions) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(256 * 1024, stdout.lock());
+
+    // 1. Emit mandatory ready handshake immediately (<1ms) BEFORE catalog/doctor load so the
+    //    host never trips its READY_TIMEOUT under cold cache or heavy disk I/O and falls back.
+    write_json_event(
+        &mut out,
+        &serde_json::json!({
+            "ev": "ready",
+            "name": "dcue",
+            "version": env!("CARGO_PKG_VERSION"),
+        }),
+    )?;
+
     let mut st = GuiState::new(ctx)?;
     st.theme = ThemePalette::from_mode_and_hints(&opts.theme, None, None, None);
 
@@ -1203,22 +1219,10 @@ pub fn run_embed_gui(ctx: RuntimeContext, opts: EmbedOptions) -> Result<()> {
     };
 
     let renderer = EmbedRenderer::new();
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(256 * 1024, stdout.lock());
     let mut pixels: Vec<u32> = Vec::with_capacity((vp.phys_w as usize) * (vp.phys_h as usize));
     let mut rle_scratch: Vec<u8> = Vec::with_capacity(128 * 1024);
 
-    // 1. Mandatory ready handshake event immediately on startup
-    write_json_event(
-        &mut out,
-        &serde_json::json!({
-            "ev": "ready",
-            "name": "dcue",
-            "version": env!("CARGO_PKG_VERSION"),
-        }),
-    )?;
-
-    // 2. Render & transmit initial frame immediately
+    // 2. Render & transmit initial collapsed-tree frame immediately
     let mut hits = renderer.render(&st, vp.phys_w, vp.phys_h, vp.scale, &mut pixels);
     if write_frame_auto(&mut out, vp.phys_w, vp.phys_h, &pixels, &mut rle_scratch).is_err() {
         return Ok(());
