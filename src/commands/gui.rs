@@ -322,6 +322,7 @@ pub struct GuiState {
     pub selection: Selection,
     pub scroll_row: usize,
     pub status_toast: Option<String>,
+    pub theme: ui::ThemePalette,
 }
 
 fn placeholder_remote_snapshot(probe: &SshHostProbe, fallback_ver: &str) -> TreeSnapshot {
@@ -391,6 +392,7 @@ impl GuiState {
             selection: Selection::None,
             scroll_row: 0,
             status_toast: None,
+            theme: ui::ThemePalette::dark(),
         };
         st.index_snapshot();
         st.rebuild_rows();
@@ -988,7 +990,13 @@ pub fn run_native_gui(_ctx: RuntimeContext) -> Result<()> {
 }
 
 #[path = "gui_ui.rs"]
-mod ui;
+pub mod ui;
+
+#[path = "gui_embed.rs"]
+pub mod embed;
+
+pub use embed::{run_embed_gui, EmbedOptions};
+pub use ui::ThemePalette;
 
 #[cfg(windows)]
 #[path = "gui_win.rs"]

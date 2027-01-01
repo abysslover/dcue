@@ -1,38 +1,170 @@
 //! Platform-agnostic native GUI theme, hit-testing, key navigation, and 3-pane renderer
-//! shared identically by Linux X11 (`mod x11`) and Windows Win32 (`mod win32`).
+//! shared identically by Linux X11 (`mod x11`), Windows Win32 (`mod win32`), and
+//! headless Lico Embedded Tab Protocol v1 (`mod embed`).
 
 use super::*;
 
-// Palette matching dcue web dashboard (dark theme)
+// Default dark theme constants kept for X11/Win32 window-class background initialization.
 pub(super) const COL_BG: u32 = 0x0c1118;
-pub(super) const COL_PANEL: u32 = 0x131a23;
-pub(super) const COL_PANEL2: u32 = 0x19222f;
-pub(super) const COL_SEL: u32 = 0x1f334d;
+#[cfg(unix)]
 pub(super) const COL_BORDER: u32 = 0x263244;
-pub(super) const COL_INK: u32 = 0xe6edf5;
-pub(super) const COL_MUTED: u32 = 0x8c9db4;
-pub(super) const COL_ACCENT: u32 = 0x58a6ff;
-pub(super) const COL_OK: u32 = 0x3fb950;
-pub(super) const COL_WARN: u32 = 0xe3b341;
-pub(super) const COL_ERR: u32 = 0xf85149;
-pub(super) const COL_HOT: u32 = 0xff9f43;
-pub(super) const COL_WARM: u32 = 0x54a0ff;
-pub(super) const COL_LOCK: u32 = 0xd28eff;
-pub(super) const COL_REPO: u32 = 0xa371f7;
-pub(super) const COL_COMP: u32 = 0x2dd4bf;
 
-pub(super) fn kind_color(k: CatalogKind) -> u32 {
-    match k {
-        CatalogKind::Code => 0x58a6ff,
-        CatalogKind::Workspace => 0xff9f43,
-        CatalogKind::Dataset => 0x3fb950,
-        CatalogKind::Model => 0xf778ba,
-        CatalogKind::Archive => 0x8b949e,
-        CatalogKind::Asset => 0xe3b341,
-        CatalogKind::Component => 0x2dd4bf,
-        CatalogKind::Repo => 0xa371f7,
-        CatalogKind::Runtime => 0x79c0ff,
-        CatalogKind::Installer => 0xffa657,
+/// Theme color palette supporting both Dark and Light modes plus optional Lico host color hints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub bg: u32,
+    pub panel: u32,
+    pub panel2: u32,
+    pub sel: u32,
+    pub border: u32,
+    pub ink: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub ok: u32,
+    pub warn: u32,
+    pub err: u32,
+    pub hot: u32,
+    pub warm: u32,
+    pub lock: u32,
+    pub repo: u32,
+    pub comp: u32,
+    pub is_light: bool,
+}
+
+impl Default for ThemePalette {
+    fn default() -> Self {
+        Self::dark()
+    }
+}
+
+fn blend_rgb(a: u32, b: u32, num: u32, den: u32) -> u32 {
+    let d = den.max(1);
+    let n = num.min(d);
+    let inv = d - n;
+    let ar = (a >> 16) & 0xff;
+    let ag = (a >> 8) & 0xff;
+    let ab = a & 0xff;
+    let br = (b >> 16) & 0xff;
+    let bg = (b >> 8) & 0xff;
+    let bb = b & 0xff;
+    let r = (ar * inv + br * n) / d;
+    let g = (ag * inv + bg * n) / d;
+    let bl = (ab * inv + bb * n) / d;
+    (r << 16) | (g << 8) | bl
+}
+
+impl ThemePalette {
+    pub const fn dark() -> Self {
+        Self {
+            bg: 0x0c1118,
+            panel: 0x131a23,
+            panel2: 0x19222f,
+            sel: 0x1f334d,
+            border: 0x263244,
+            ink: 0xe6edf5,
+            muted: 0x8c9db4,
+            accent: 0x58a6ff,
+            ok: 0x3fb950,
+            warn: 0xe3b341,
+            err: 0xf85149,
+            hot: 0xff9f43,
+            warm: 0x54a0ff,
+            lock: 0xd28eff,
+            repo: 0xa371f7,
+            comp: 0x2dd4bf,
+            is_light: false,
+        }
+    }
+
+    pub const fn light() -> Self {
+        Self {
+            bg: 0xf6f8fa,
+            panel: 0xffffff,
+            panel2: 0xeef2f6,
+            sel: 0xdbeafe,
+            border: 0xd0d7de,
+            ink: 0x1f2328,
+            muted: 0x57606a,
+            accent: 0x0969da,
+            ok: 0x1a7f37,
+            warn: 0x9a6700,
+            err: 0xcf222e,
+            hot: 0xbc4c00,
+            warm: 0x0969da,
+            lock: 0x8250df,
+            repo: 0x8250df,
+            comp: 0x0e7490,
+            is_light: true,
+        }
+    }
+
+    /// Builds a palette from `"dark"` or `"light"` mode and optional `0xFFRRGGBB` host hints.
+    pub fn from_mode_and_hints(
+        mode: &str,
+        bg: Option<u32>,
+        fg: Option<u32>,
+        accent: Option<u32>,
+    ) -> Self {
+        let mut p = if mode.trim().eq_ignore_ascii_case("light") {
+            Self::light()
+        } else {
+            Self::dark()
+        };
+        if let Some(raw_accent) = accent {
+            p.accent = raw_accent & 0x00ff_ffff;
+        }
+        if let Some(raw_fg) = fg {
+            p.ink = raw_fg & 0x00ff_ffff;
+        }
+        if let Some(raw_bg) = bg {
+            let b = raw_bg & 0x00ff_ffff;
+            p.bg = b;
+            if p.is_light {
+                p.panel = blend_rgb(b, 0xffffff, 60, 100);
+                p.panel2 = blend_rgb(b, p.ink, 5, 100);
+                p.border = blend_rgb(b, p.ink, 16, 100);
+                p.sel = blend_rgb(b, p.accent, 16, 100);
+            } else {
+                p.panel = blend_rgb(b, p.ink, 4, 100);
+                p.panel2 = blend_rgb(b, p.ink, 8, 100);
+                p.border = blend_rgb(b, p.ink, 16, 100);
+                p.sel = blend_rgb(b, p.accent, 22, 100);
+            }
+        }
+        if bg.is_some() || fg.is_some() {
+            p.muted = blend_rgb(p.ink, p.bg, 42, 100);
+        }
+        p
+    }
+
+    pub const fn kind_color(&self, k: CatalogKind) -> u32 {
+        if self.is_light {
+            match k {
+                CatalogKind::Code => 0x0969da,
+                CatalogKind::Workspace => 0xbc4c00,
+                CatalogKind::Dataset => 0x1a7f37,
+                CatalogKind::Model => 0xbf3989,
+                CatalogKind::Archive => 0x57606a,
+                CatalogKind::Asset => 0x9a6700,
+                CatalogKind::Component => 0x0e7490,
+                CatalogKind::Repo => 0x8250df,
+                CatalogKind::Runtime => 0x0550ae,
+                CatalogKind::Installer => 0x953800,
+            }
+        } else {
+            match k {
+                CatalogKind::Code => 0x58a6ff,
+                CatalogKind::Workspace => 0xff9f43,
+                CatalogKind::Dataset => 0x3fb950,
+                CatalogKind::Model => 0xf778ba,
+                CatalogKind::Archive => 0x8b949e,
+                CatalogKind::Asset => 0xe3b341,
+                CatalogKind::Component => 0x2dd4bf,
+                CatalogKind::Repo => 0xa371f7,
+                CatalogKind::Runtime => 0x79c0ff,
+                CatalogKind::Installer => 0xffa657,
+            }
+        }
     }
 }
 
@@ -69,57 +201,85 @@ pub(super) enum GuiKey {
     Escape,
     Return,
     Backspace,
+    Tab,
     Left,
     Up,
     Right,
     Down,
     PageUp,
     PageDown,
+    Home,
+    End,
     Char(char),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UiEffect {
+    None,
+    Copy(String),
+}
+
 pub(super) fn apply_hit_action(st: &mut GuiState, act: HitAction) {
+    let _ = apply_hit_action_ex(st, act, true);
+}
+
+pub(super) fn apply_hit_action_ex(
+    st: &mut GuiState,
+    act: HitAction,
+    use_local_clipboard: bool,
+) -> UiEffect {
     match act {
         HitAction::Overview => {
             st.selection = Selection::None;
+            UiEffect::None
         }
         HitAction::Refresh => {
             st.refresh();
+            UiEffect::None
         }
         HitAction::Reorganize => {
             st.reorganize_active_host();
+            UiEffect::None
         }
         HitAction::ScanSsh => {
             st.scan_ssh();
+            UiEffect::None
         }
         HitAction::SelectHost(alias) => {
             st.select_host(&alias);
+            UiEffect::None
         }
         HitAction::SearchBox => {
             st.search_focused = true;
+            UiEffect::None
         }
         HitAction::KindFilter(k) => {
             st.kind_filter = k;
             st.scroll_row = 0;
             st.rebuild_rows();
+            UiEffect::None
         }
         HitAction::DomainFilter(d) => {
             st.domain_filter = d;
             st.scroll_row = 0;
             st.rebuild_rows();
+            UiEffect::None
         }
         HitAction::TreeRow { idx, toggle } => {
             st.activate_row(idx, toggle);
+            UiEffect::None
         }
         HitAction::JumpItem(id) => {
             st.selection = Selection::Item(id);
+            UiEffect::None
         }
         HitAction::CopyPath(p) => {
-            if copy_to_clipboard(&p) {
+            if !use_local_clipboard || copy_to_clipboard(&p) {
                 st.status_toast = Some(format!("Copied: {}", p));
             } else {
                 st.status_toast = Some(format!("Path: {}", p));
             }
+            UiEffect::Copy(p)
         }
     }
 }
@@ -127,57 +287,69 @@ pub(super) fn apply_hit_action(st: &mut GuiState, act: HitAction) {
 /// Applies a keyboard event identically across X11 and Win32.
 /// Returns `(should_quit, dirty)`.
 pub(super) fn apply_key(st: &mut GuiState, key: GuiKey, viewport_h: i32) -> (bool, bool) {
+    let (quit, dirty, _) = apply_key_ex(st, key, viewport_h, true);
+    (quit, dirty)
+}
+
+/// Applies a keyboard event and also reports any host-forwarded UI effect (e.g. clipboard copy).
+/// Returns `(should_quit, dirty, effect)`.
+pub(super) fn apply_key_ex(
+    st: &mut GuiState,
+    key: GuiKey,
+    viewport_h: i32,
+    use_local_clipboard: bool,
+) -> (bool, bool, UiEffect) {
     if st.search_focused {
         match key {
             GuiKey::Escape => {
                 st.search_focused = false;
                 st.search_query.clear();
                 st.rebuild_rows();
-                return (false, true);
+                return (false, true, UiEffect::None);
             }
-            GuiKey::Return => {
+            GuiKey::Return | GuiKey::Tab => {
                 st.search_focused = false;
-                return (false, true);
+                return (false, true, UiEffect::None);
             }
             GuiKey::Backspace => {
                 st.search_query.pop();
                 st.scroll_row = 0;
                 st.rebuild_rows();
-                return (false, true);
+                return (false, true, UiEffect::None);
             }
             GuiKey::Char(ch) if !ch.is_control() => {
                 st.search_query.push(ch);
                 st.scroll_row = 0;
                 st.rebuild_rows();
-                return (false, true);
+                return (false, true, UiEffect::None);
             }
-            _ => return (false, false),
+            _ => return (false, false, UiEffect::None),
         }
     }
     match key {
-        GuiKey::Escape | GuiKey::Char('q') => (true, false),
-        GuiKey::Char('/') => {
+        GuiKey::Escape | GuiKey::Char('q') => (true, false, UiEffect::None),
+        GuiKey::Char('/') | GuiKey::Tab => {
             st.search_focused = true;
-            (false, true)
+            (false, true, UiEffect::None)
         }
         GuiKey::Char('r') => {
             st.refresh();
-            (false, true)
+            (false, true, UiEffect::None)
         }
         GuiKey::Char('o') => {
             st.reorganize_active_host();
-            (false, true)
+            (false, true, UiEffect::None)
         }
         GuiKey::Char('c') => {
             if let Some(p) = st.selected_path() {
-                if copy_to_clipboard(&p) {
+                if !use_local_clipboard || copy_to_clipboard(&p) {
                     st.status_toast = Some(format!("Copied: {}", p));
                 } else {
                     st.status_toast = Some(format!("Path: {}", p));
                 }
-                (false, true)
+                (false, true, UiEffect::Copy(p))
             } else {
-                (false, false)
+                (false, false, UiEffect::None)
             }
         }
         GuiKey::Up if st.selected_row > 0 => {
@@ -186,7 +358,7 @@ pub(super) fn apply_key(st: &mut GuiState, key: GuiKey, viewport_h: i32) -> (boo
                 st.scroll_row = st.selected_row;
             }
             st.select_row_only(st.selected_row);
-            (false, true)
+            (false, true, UiEffect::None)
         }
         GuiKey::Down if st.selected_row + 1 < st.rows.len() => {
             st.selected_row += 1;
@@ -195,13 +367,13 @@ pub(super) fn apply_key(st: &mut GuiState, key: GuiKey, viewport_h: i32) -> (boo
                 st.scroll_row = st.selected_row + 1 - max_vis;
             }
             st.select_row_only(st.selected_row);
-            (false, true)
+            (false, true, UiEffect::None)
         }
         GuiKey::PageUp => {
             st.selected_row = st.selected_row.saturating_sub(15);
             st.scroll_row = st.scroll_row.saturating_sub(15);
             st.select_row_only(st.selected_row);
-            (false, true)
+            (false, true, UiEffect::None)
         }
         GuiKey::PageDown if !st.rows.is_empty() => {
             st.selected_row = (st.selected_row + 15).min(st.rows.len() - 1);
@@ -210,17 +382,30 @@ pub(super) fn apply_key(st: &mut GuiState, key: GuiKey, viewport_h: i32) -> (boo
                 st.scroll_row = st.selected_row + 1 - max_vis;
             }
             st.select_row_only(st.selected_row);
-            (false, true)
+            (false, true, UiEffect::None)
+        }
+        GuiKey::Home if !st.rows.is_empty() => {
+            st.selected_row = 0;
+            st.scroll_row = 0;
+            st.select_row_only(0);
+            (false, true, UiEffect::None)
+        }
+        GuiKey::End if !st.rows.is_empty() => {
+            st.selected_row = st.rows.len() - 1;
+            let max_vis = ((viewport_h - 164) / 22).max(1) as usize;
+            st.scroll_row = st.rows.len().saturating_sub(max_vis);
+            st.select_row_only(st.selected_row);
+            (false, true, UiEffect::None)
         }
         GuiKey::Return | GuiKey::Right => {
             st.activate_row(st.selected_row, true);
-            (false, true)
+            (false, true, UiEffect::None)
         }
         GuiKey::Left => {
             st.collapse_current();
-            (false, true)
+            (false, true, UiEffect::None)
         }
-        _ => (false, false),
+        _ => (false, false, UiEffect::None),
     }
 }
 
@@ -235,6 +420,7 @@ pub(super) trait DrawSurface {
 pub(super) struct Canvas<'a, S: DrawSurface> {
     surf: &'a mut S,
     pub(super) hits: Vec<HitBox>,
+    theme: ThemePalette,
 }
 
 impl<'a, S: DrawSurface> Canvas<'a, S> {
@@ -242,6 +428,7 @@ impl<'a, S: DrawSurface> Canvas<'a, S> {
         Self {
             surf,
             hits: Vec::new(),
+            theme: ThemePalette::dark(),
         }
     }
 
@@ -278,11 +465,12 @@ impl<'a, S: DrawSurface> Canvas<'a, S> {
         accent: u32,
         action: HitAction,
     ) -> i32 {
+        let th = self.theme;
         let w = (label.len() as i32 * self.surf.char_w()) + 16;
         let h = 22;
-        let bg = if active { COL_SEL } else { COL_PANEL2 };
-        let border = if active { accent } else { COL_BORDER };
-        let fg = if active { COL_INK } else { COL_MUTED };
+        let bg = if active { th.sel } else { th.panel2 };
+        let border = if active { accent } else { th.border };
+        let fg = if active { th.ink } else { th.muted };
         self.fill_rect(x, y, w, h, bg);
         self.stroke_rect(x, y, w, h, border);
         self.text(x + 8, y + 15, label, fg, active, w - 10);
@@ -297,22 +485,24 @@ pub(super) fn render_frame<S: DrawSurface>(
     width: i32,
     height: i32,
 ) {
+    let th = st.theme;
+    c.theme = th;
     c.hits.clear();
-    c.fill_rect(0, 0, width, height, COL_BG);
+    c.fill_rect(0, 0, width, height, th.bg);
 
     // === 1. Top Header Bar ===
     let header_h = 140;
-    c.fill_rect(0, 0, width, header_h, COL_PANEL);
-    c.line(0, header_h - 1, width, header_h - 1, COL_BORDER);
+    c.fill_rect(0, 0, width, header_h, th.panel);
+    c.line(0, header_h - 1, width, header_h - 1, th.border);
 
     // Row 1 (y = 8): Brand & primary controls
-    c.fill_rect(12, 8, 22, 22, COL_ACCENT);
-    c.text(19, 23, "d", COL_BG, true, 16);
+    c.fill_rect(12, 8, 22, 22, th.accent);
+    c.text(19, 23, "d", th.bg, true, 16);
     let title = format!(
         "dcue v{}  |  [{}] {}",
         st.snap.version, st.active_host, st.snap.registry_dir
     );
-    c.text(42, 23, &title, COL_INK, true, (width - 510).max(140));
+    c.text(42, 23, &title, th.ink, true, (width - 510).max(140));
 
     // Doctor badge + Reorganize + Overview + Refresh
     let doc_lbl = if st.snap.doctor.ok {
@@ -324,11 +514,11 @@ pub(super) fn render_frame<S: DrawSurface>(
         )
     };
     let doc_col = if st.snap.doctor.errors > 0 {
-        COL_ERR
+        th.err
     } else if st.snap.doctor.warnings > 0 {
-        COL_WARN
+        th.warn
     } else {
-        COL_OK
+        th.ok
     };
     let right_x = (width - 460).max(260);
     let rw = c.chip(
@@ -336,7 +526,7 @@ pub(super) fn render_frame<S: DrawSurface>(
         8,
         "Reorganize",
         true,
-        COL_WARN,
+        th.warn,
         HitAction::Reorganize,
     );
     let dw = c.chip(
@@ -352,7 +542,7 @@ pub(super) fn render_frame<S: DrawSurface>(
         8,
         "Overview",
         matches!(st.selection, Selection::None),
-        COL_ACCENT,
+        th.accent,
         HitAction::Overview,
     );
     c.chip(
@@ -360,7 +550,7 @@ pub(super) fn render_frame<S: DrawSurface>(
         8,
         "Refresh",
         false,
-        COL_ACCENT,
+        th.accent,
         HitAction::Refresh,
     );
 
@@ -371,7 +561,7 @@ pub(super) fn render_frame<S: DrawSurface>(
         36,
         "local",
         st.active_host == "local",
-        COL_OK,
+        th.ok,
         HitAction::SelectHost("local".to_string()),
     ) + 5;
     let scan_lbl = if st.ssh_scanning {
@@ -385,11 +575,11 @@ pub(super) fn render_frame<S: DrawSurface>(
     let mut rendered_hosts = 0usize;
     for probe in &reachable_hosts {
         let (accent, suffix) = match (probe.state, probe.lico_running) {
-            (HostProbeState::DcueReady, true) => (COL_OK, "[L]"),
-            (HostProbeState::DcueReady, false) => (COL_OK, ""),
-            (HostProbeState::Unorganized, true) => (COL_WARN, "[L]"),
-            (HostProbeState::Unorganized, false) => (COL_WARN, "*"),
-            _ => (COL_MUTED, ""),
+            (HostProbeState::DcueReady, true) => (th.ok, "[L]"),
+            (HostProbeState::DcueReady, false) => (th.ok, ""),
+            (HostProbeState::Unorganized, true) => (th.warn, "[L]"),
+            (HostProbeState::Unorganized, false) => (th.warn, "*"),
+            _ => (th.muted, ""),
         };
         let lbl = if suffix.is_empty() {
             probe.alias.clone()
@@ -412,14 +602,14 @@ pub(super) fn render_frame<S: DrawSurface>(
     }
     let hidden_hosts = reachable_hosts.len().saturating_sub(rendered_hosts);
     if hidden_hosts > 0 && hx + 36 <= scan_x {
-        c.text(hx + 2, 51, &format!("+{hidden_hosts}"), COL_MUTED, false, 36);
+        c.text(hx + 2, 51, &format!("+{hidden_hosts}"), th.muted, false, 36);
     }
     c.chip(
         scan_x.max(hx + 4),
         36,
         scan_lbl,
         st.ssh_scanning,
-        COL_ACCENT,
+        th.accent,
         HitAction::ScanSsh,
     );
 
@@ -429,8 +619,8 @@ pub(super) fn render_frame<S: DrawSurface>(
     for (i, t) in st.snap.tiers.iter().enumerate() {
         let tx = 12 + (i as i32) * (tier_w + 10);
         let ty = 66;
-        c.fill_rect(tx, ty, tier_w, 30, COL_PANEL2);
-        c.stroke_rect(tx, ty, tier_w, 30, COL_BORDER);
+        c.fill_rect(tx, ty, tier_w, 30, th.panel2);
+        c.stroke_rect(tx, ty, tier_w, 30, th.border);
         let hdr = if let Some(ref err) = t.error {
             format!("{}: ERR {}", t.label, err)
         } else {
@@ -439,39 +629,39 @@ pub(super) fn render_frame<S: DrawSurface>(
                 t.label, t.used_human, t.total_human, t.used_pct, t.avail_human
             )
         };
-        c.text(tx + 8, ty + 14, &hdr, COL_MUTED, false, tier_w - 16);
+        c.text(tx + 8, ty + 14, &hdr, th.muted, false, tier_w - 16);
         let bar_x = tx + 8;
         let bar_y = ty + 19;
         let bar_w = (tier_w - 16).max(20);
-        c.fill_rect(bar_x, bar_y, bar_w, 6, COL_BG);
+        c.fill_rect(bar_x, bar_y, bar_w, 6, th.bg);
         let pct = t.used_pct.clamp(0.0, 100.0);
         let fill_w = ((bar_w as f64) * pct / 100.0).round() as i32;
         let fill_col = if t.over_budget {
-            COL_ERR
+            th.err
         } else if t.id == "hot" {
-            COL_HOT
+            th.hot
         } else {
-            COL_WARM
+            th.warm
         };
         c.fill_rect(bar_x, bar_y, fill_w, 6, fill_col);
         if let Some(b) = t.budget_pct {
             let bx = bar_x + ((bar_w as f64) * (b as f64) / 100.0).round() as i32;
-            c.line(bx, bar_y - 2, bx, bar_y + 8, COL_INK);
+            c.line(bx, bar_y - 2, bx, bar_y + 8, th.ink);
         }
     }
 
     // Row 4 (y = 104..130): Search box + Kind filter chips row
     let search_w = 220;
-    c.fill_rect(12, 104, search_w, 24, COL_BG);
+    c.fill_rect(12, 104, search_w, 24, th.bg);
     c.stroke_rect(
         12,
         104,
         search_w,
         24,
         if st.search_focused {
-            COL_ACCENT
+            th.accent
         } else {
-            COL_BORDER
+            th.border
         },
     );
     let search_txt = if st.search_query.is_empty() {
@@ -488,9 +678,9 @@ pub(super) fn render_frame<S: DrawSurface>(
         120,
         search_txt,
         if st.search_query.is_empty() {
-            COL_MUTED
+            th.muted
         } else {
-            COL_INK
+            th.ink
         },
         false,
         search_w - 12,
@@ -504,7 +694,7 @@ pub(super) fn render_frame<S: DrawSurface>(
         105,
         &all_lbl,
         st.kind_filter.is_none(),
-        COL_ACCENT,
+        th.accent,
         HitAction::KindFilter(None),
     ) + 4;
     let kind_pairs = [
@@ -527,7 +717,7 @@ pub(super) fn render_frame<S: DrawSurface>(
             105,
             &lbl,
             st.kind_filter == Some(k),
-            kind_color(k),
+            th.kind_color(k),
             HitAction::KindFilter(Some(k)),
         ) + 4;
     }
@@ -542,10 +732,10 @@ pub(super) fn render_frame<S: DrawSurface>(
     let right_w = width - right_x0;
 
     // Left pane background & subheader
-    c.fill_rect(0, body_y, left_w, body_h, COL_PANEL);
-    c.line(left_w - 1, body_y, left_w - 1, body_y + body_h, COL_BORDER);
-    c.fill_rect(0, body_y, left_w - 1, 24, COL_PANEL2);
-    c.line(0, body_y + 23, left_w - 1, body_y + 23, COL_BORDER);
+    c.fill_rect(0, body_y, left_w, body_h, th.panel);
+    c.line(left_w - 1, body_y, left_w - 1, body_y + body_h, th.border);
+    c.fill_rect(0, body_y, left_w - 1, 24, th.panel2);
+    c.line(0, body_y + 23, left_w - 1, body_y + 23, th.border);
     let tree_hdr = format!(
         "PROJECT TREE (lazy)  rows={}{}",
         st.rows.len(),
@@ -554,7 +744,7 @@ pub(super) fn render_frame<S: DrawSurface>(
             .map(|d| format!("  domain={}", d))
             .unwrap_or_default()
     );
-    c.text(10, body_y + 16, &tree_hdr, COL_MUTED, true, left_w - 20);
+    c.text(10, body_y + 16, &tree_hdr, th.muted, true, left_w - 20);
 
     let row_h = 22;
     let list_y = body_y + 26;
@@ -566,8 +756,8 @@ pub(super) fn render_frame<S: DrawSurface>(
         let ry = list_y + (offset as i32) * row_h;
         let is_sel = idx == st.selected_row;
         if is_sel {
-            c.fill_rect(4, ry, left_w - 9, row_h - 1, COL_SEL);
-            c.stroke_rect(4, ry, left_w - 9, row_h - 1, COL_ACCENT);
+            c.fill_rect(4, ry, left_w - 9, row_h - 1, th.sel);
+            c.stroke_rect(4, ry, left_w - 9, row_h - 1, th.accent);
         }
 
         match &st.rows[idx] {
@@ -578,7 +768,7 @@ pub(super) fn render_frame<S: DrawSurface>(
                 expanded,
             } => {
                 if !is_sel {
-                    c.fill_rect(4, ry, left_w - 9, row_h - 2, COL_PANEL2);
+                    c.fill_rect(4, ry, left_w - 9, row_h - 2, th.panel2);
                 }
                 let marker = if *expanded { "v" } else { ">" };
                 let warn_str = if *warnings > 0 {
@@ -587,7 +777,7 @@ pub(super) fn render_frame<S: DrawSurface>(
                     String::new()
                 };
                 let txt = format!("{} {} ({}){}", marker, name, shown, warn_str);
-                c.text(10, ry + 15, &txt, COL_INK, true, left_w - 20);
+                c.text(10, ry + 15, &txt, th.ink, true, left_w - 20);
                 c.hit(
                     4,
                     ry,
@@ -604,7 +794,7 @@ pub(super) fn render_frame<S: DrawSurface>(
             } => {
                 let marker = if *expanded { "v" } else { ">" };
                 let txt = format!("{} {} ({})", marker, category, shown);
-                c.text(22, ry + 15, &txt, COL_MUTED, true, left_w - 30);
+                c.text(22, ry + 15, &txt, th.muted, true, left_w - 30);
                 c.hit(
                     4,
                     ry,
@@ -630,8 +820,8 @@ pub(super) fn render_frame<S: DrawSurface>(
                     } else {
                         " "
                     };
-                    c.text(indent, ry + 15, chevron, COL_MUTED, false, 14);
-                    c.fill_rect(indent + 14, ry + 7, 7, 7, kind_color(it.kind));
+                    c.text(indent, ry + 15, chevron, th.muted, false, 14);
+                    c.fill_rect(indent + 14, ry + 7, 7, 7, th.kind_color(it.kind));
                     let mut badges = Vec::new();
                     if it.is_git {
                         badges.push("git");
@@ -651,7 +841,7 @@ pub(super) fn render_frame<S: DrawSurface>(
                         format!(" [{}]", badges.join("/"))
                     };
                     let label = format!("{}{}", it.name, badge_str);
-                    let col = if it.restricted { COL_LOCK } else { COL_INK };
+                    let col = if it.restricted { th.lock } else { th.ink };
                     c.text(indent + 26, ry + 15, &label, col, false, left_w - indent - 34);
                     // Clicking chevron toggles lazy expansion; clicking label selects
                     if *can_expand {
@@ -688,7 +878,7 @@ pub(super) fn render_frame<S: DrawSurface>(
                 } else {
                     " "
                 };
-                c.text(indent, ry + 15, chevron, COL_MUTED, false, 14);
+                c.text(indent, ry + 15, chevron, th.muted, false, 14);
                 let suffix = if entry.restricted {
                     " [LOCK]".to_string()
                 } else if entry.is_dir {
@@ -702,11 +892,11 @@ pub(super) fn render_frame<S: DrawSurface>(
                 };
                 let txt = format!("{}{}", entry.name, suffix);
                 let col = if entry.restricted {
-                    COL_LOCK
+                    th.lock
                 } else if entry.is_dir {
-                    COL_ACCENT
+                    th.accent
                 } else {
-                    COL_MUTED
+                    th.muted
                 };
                 c.text(indent + 16, ry + 15, &txt, col, false, left_w - indent - 24);
                 c.hit(
@@ -722,7 +912,7 @@ pub(super) fn render_frame<S: DrawSurface>(
             }
             FlatRow::FsMessage { text, depth } => {
                 let indent = 12 + (*depth as i32) * 14;
-                c.text(indent, ry + 15, text, COL_MUTED, false, left_w - indent - 14);
+                c.text(indent, ry + 15, text, th.muted, false, left_w - indent - 14);
             }
         }
     }
@@ -732,12 +922,12 @@ pub(super) fn render_frame<S: DrawSurface>(
 
     // === 4. Footer Status Bar ===
     let fy = height - footer_h;
-    c.fill_rect(0, fy, width, footer_h, COL_PANEL2);
-    c.line(0, fy, width, fy, COL_BORDER);
+    c.fill_rect(0, fy, width, footer_h, th.panel2);
+    c.line(0, fy, width, fy, th.border);
     let hint = st.status_toast.as_deref().unwrap_or(
         "Keys: Up/Down navigate | Enter/Right expand | Left collapse | / search | o reorganize (dcue-worker) | c copy | r refresh | Esc quit",
     );
-    c.text(10, fy + 16, hint, COL_MUTED, false, width - 20);
+    c.text(10, fy + 16, hint, th.muted, false, width - 20);
 }
 
 fn render_right_pane<S: DrawSurface>(
@@ -748,6 +938,7 @@ fn render_right_pane<S: DrawSurface>(
     w: i32,
     _h: i32,
 ) {
+    let th = st.theme;
     match &st.selection {
         Selection::None => {
             if st.snap.domains.is_empty() {
@@ -757,8 +948,8 @@ fn render_right_pane<S: DrawSurface>(
                     .map(|p| p.mounts.as_slice())
                     .unwrap_or(st.local_mounts.as_slice());
                 let card_h = (170 + mounts.len().min(8) as i32 * 22).max(200);
-                c.fill_rect(x, y, w, card_h, COL_PANEL);
-                c.stroke_rect(x, y, w, card_h, COL_WARN);
+                c.fill_rect(x, y, w, card_h, th.panel);
+                c.stroke_rect(x, y, w, card_h, th.warn);
                 let hdr = if st.active_host == "local" {
                     "UNORGANIZED LOCAL WORKSPACE (READY FOR dcue-worker)".to_string()
                 } else {
@@ -768,7 +959,7 @@ fn render_right_pane<S: DrawSurface>(
                         probe.map(|p| p.state.as_str()).unwrap_or("unprobed")
                     )
                 };
-                c.text(x + 12, y + 24, &hdr, COL_WARN, true, w - 24);
+                c.text(x + 12, y + 24, &hdr, th.warn, true, w - 24);
                 let route_line = match probe {
                     Some(p) if p.lico_running => format!(
                         "Lico routing: remote Lico host running on {} (dcue-worker runs natively on {})",
@@ -780,15 +971,15 @@ fn render_right_pane<S: DrawSurface>(
                     ),
                     None => "Lico routing: local Lico session dcue-worker".to_string(),
                 };
-                c.text(x + 12, y + 48, &route_line, COL_ACCENT, false, w - 24);
+                c.text(x + 12, y + 48, &route_line, th.accent, false, w - 24);
                 if let Some(err) = probe.and_then(|p| p.error.as_deref()) {
-                    c.text(x + 12, y + 68, err, COL_ERR, false, w - 24);
+                    c.text(x + 12, y + 68, err, th.err, false, w - 24);
                 } else {
                     c.text(
                         x + 12,
                         y + 68,
                         "Click Reorganize to launch dcue-worker: audits disks, shows dry-run plan .md, then executes after approval.",
-                        COL_MUTED,
+                        th.muted,
                         false,
                         w - 24,
                     );
@@ -798,10 +989,10 @@ fn render_right_pane<S: DrawSurface>(
                     y + 84,
                     "Reorganize with dcue-worker (dry-run .md -> approve)",
                     true,
-                    COL_WARN,
+                    th.warn,
                     HitAction::Reorganize,
                 );
-                c.text(x + 12, y + 128, "DETECTED DISK MOUNTS:", COL_INK, true, w - 24);
+                c.text(x + 12, y + 128, "DETECTED DISK MOUNTS:", th.ink, true, w - 24);
                 for (i, m) in mounts.iter().take(8).enumerate() {
                     let mline = format!(
                         "{}   {} / {} ({:.1}%, avail {})",
@@ -811,7 +1002,7 @@ fn render_right_pane<S: DrawSurface>(
                         x + 16,
                         y + 150 + (i as i32) * 22,
                         &mline,
-                        COL_MUTED,
+                        th.muted,
                         false,
                         w - 32,
                     );
@@ -820,13 +1011,13 @@ fn render_right_pane<S: DrawSurface>(
             }
             // Card 1: Domain x Kind stacked bar chart
             let card_h = (st.snap.domains.len() as i32 * 32 + 62).max(140);
-            c.fill_rect(x, y, w, card_h, COL_PANEL);
-            c.stroke_rect(x, y, w, card_h, COL_BORDER);
+            c.fill_rect(x, y, w, card_h, th.panel);
+            c.stroke_rect(x, y, w, card_h, th.border);
             c.text(
                 x + 12,
                 y + 22,
                 "WORKSPACE OVERVIEW / DOMAIN DISTRIBUTION (click row to filter)",
-                COL_INK,
+                th.ink,
                 true,
                 w - 130,
             );
@@ -836,7 +1027,7 @@ fn render_right_pane<S: DrawSurface>(
                     y + 6,
                     "Clear Filter",
                     true,
-                    COL_ACCENT,
+                    th.accent,
                     HitAction::DomainFilter(None),
                 );
             }
@@ -849,9 +1040,9 @@ fn render_right_pane<S: DrawSurface>(
                     .as_deref()
                     .is_some_and(|d| d.eq_ignore_ascii_case(&dom.name));
                 if active {
-                    c.fill_rect(x + 8, ry - 4, w - 16, 26, COL_SEL);
+                    c.fill_rect(x + 8, ry - 4, w - 16, 26, th.sel);
                 }
-                c.text(x + 14, ry + 13, &dom.name, COL_INK, true, 96);
+                c.text(x + 14, ry + 13, &dom.name, th.ink, true, 96);
                 let bw = (((dom.total_items as f64) / total) * (max_bar as f64))
                     .round()
                     .max(8.0) as i32;
@@ -879,12 +1070,12 @@ fn render_right_pane<S: DrawSurface>(
                             * (bw as f64))
                             .round()
                             .max(2.0) as i32;
-                        c.fill_rect(sx, ry, seg, 16, kind_color(k));
+                        c.fill_rect(sx, ry, seg, 16, th.kind_color(k));
                         sx += seg;
                     }
                 }
                 let count_str = format!("{}", dom.total_items);
-                c.text(sx + 8, ry + 13, &count_str, COL_MUTED, false, 50);
+                c.text(sx + 8, ry + 13, &count_str, th.muted, false, 50);
                 c.hit(
                     x + 8,
                     ry - 4,
@@ -901,13 +1092,13 @@ fn render_right_pane<S: DrawSurface>(
             // Card 2: Cross-link & Doctor summary
             let y2 = y + card_h + 12;
             let doc_h = 130 + (st.snap.doctor.findings.len().min(6) as i32 * 20);
-            c.fill_rect(x, y2, w, doc_h, COL_PANEL);
-            c.stroke_rect(x, y2, w, doc_h, COL_BORDER);
+            c.fill_rect(x, y2, w, doc_h, th.panel);
+            c.stroke_rect(x, y2, w, doc_h, th.border);
             c.text(
                 x + 12,
                 y2 + 22,
                 "ECOSYSTEM HEALTH & LAZY EXPLORER",
-                COL_INK,
+                th.ink,
                 true,
                 w - 24,
             );
@@ -917,9 +1108,9 @@ fn render_right_pane<S: DrawSurface>(
                 st.snap.domains.len(),
                 st.snap.relations.len()
             );
-            c.text(x + 12, y2 + 46, &line1, COL_MUTED, false, w - 24);
+            c.text(x + 12, y2 + 46, &line1, th.muted, false, w - 24);
             let line2 = "Click '>' on any category or project in the left tree to lazy-load directories on demand.";
-            c.text(x + 12, y2 + 66, line2, COL_ACCENT, false, w - 24);
+            c.text(x + 12, y2 + 66, line2, th.accent, false, w - 24);
             let doc_line = if st.snap.doctor.ok {
                 format!(
                     "Doctor: OK ({} roots, {} registered projects, 0 issues)",
@@ -935,7 +1126,7 @@ fn render_right_pane<S: DrawSurface>(
                 x + 12,
                 y2 + 92,
                 &doc_line,
-                if st.snap.doctor.ok { COL_OK } else { COL_WARN },
+                if st.snap.doctor.ok { th.ok } else { th.warn },
                 true,
                 w - 24,
             );
@@ -946,9 +1137,9 @@ fn render_right_pane<S: DrawSurface>(
                     y2 + 116 + (i as i32) * 20,
                     &ftxt,
                     if f.severity == "error" {
-                        COL_ERR
+                        th.err
                     } else {
-                        COL_WARN
+                        th.warn
                     },
                     false,
                     w - 32,
@@ -956,14 +1147,14 @@ fn render_right_pane<S: DrawSurface>(
             }
         }
         Selection::Fs(ent) => {
-            c.fill_rect(x, y, w, 150, COL_PANEL);
-            c.stroke_rect(x, y, w, 150, COL_BORDER);
+            c.fill_rect(x, y, w, 150, th.panel);
+            c.stroke_rect(x, y, w, 150, th.border);
             let title = format!(
                 "{}{}",
                 ent.name,
                 if ent.is_dir { "/" } else { "" }
             );
-            c.text(x + 12, y + 24, &title, COL_INK, true, w - 24);
+            c.text(x + 12, y + 24, &title, th.ink, true, w - 24);
             let meta = format!(
                 "type={}  size={}  restricted={}",
                 if ent.is_dir { "directory" } else { "file" },
@@ -974,19 +1165,19 @@ fn render_right_pane<S: DrawSurface>(
                 x + 12,
                 y + 48,
                 &meta,
-                if ent.restricted { COL_LOCK } else { COL_MUTED },
+                if ent.restricted { th.lock } else { th.muted },
                 false,
                 w - 24,
             );
-            c.fill_rect(x + 12, y + 66, w - 92, 26, COL_PANEL2);
-            c.stroke_rect(x + 12, y + 66, w - 92, 26, COL_BORDER);
-            c.text(x + 20, y + 83, &ent.path, COL_INK, false, w - 108);
+            c.fill_rect(x + 12, y + 66, w - 92, 26, th.panel2);
+            c.stroke_rect(x + 12, y + 66, w - 92, 26, th.border);
+            c.text(x + 20, y + 83, &ent.path, th.ink, false, w - 108);
             c.chip(
                 x + w - 72,
                 y + 68,
                 "Copy",
                 false,
-                COL_ACCENT,
+                th.accent,
                 HitAction::CopyPath(ent.path.clone()),
             );
             if ent.restricted {
@@ -994,7 +1185,7 @@ fn render_right_pane<S: DrawSurface>(
                     x + 12,
                     y + 116,
                     "LOCK: Restricted metadata-only directory (inner files are never read).",
-                    COL_LOCK,
+                    th.lock,
                     true,
                     w - 24,
                 );
@@ -1019,9 +1210,9 @@ fn render_right_pane<S: DrawSurface>(
                 paths.push(("PATH", it.primary_path.as_str()));
             }
             let card_h = 92 + (paths.len() as i32 * 30) + if it.restricted { 26 } else { 0 };
-            c.fill_rect(x, y, w, card_h, COL_PANEL);
-            c.stroke_rect(x, y, w, card_h, COL_BORDER);
-            c.text(x + 12, y + 24, &it.name, COL_INK, true, w - 24);
+            c.fill_rect(x, y, w, card_h, th.panel);
+            c.stroke_rect(x, y, w, card_h, th.border);
+            c.text(x + 12, y + 24, &it.name, th.ink, true, w - 24);
             let sub = format!(
                 "kind={}  domain={}  category={}{}{}",
                 it.kind.as_str(),
@@ -1033,9 +1224,9 @@ fn render_right_pane<S: DrawSurface>(
                     .unwrap_or_default(),
                 if it.is_git { "  [git]" } else { "" }
             );
-            c.text(x + 12, y + 46, &sub, kind_color(it.kind), false, w - 24);
+            c.text(x + 12, y + 46, &sub, th.kind_color(it.kind), false, w - 24);
             if !it.summary.is_empty() {
-                c.text(x + 12, y + 66, &it.summary, COL_MUTED, false, w - 24);
+                c.text(x + 12, y + 66, &it.summary, th.muted, false, w - 24);
             }
             let mut py = y + 82;
             if it.restricted {
@@ -1043,23 +1234,23 @@ fn render_right_pane<S: DrawSurface>(
                     x + 12,
                     py + 12,
                     "LOCK: Restricted metadata-only directory (inner files are never read).",
-                    COL_LOCK,
+                    th.lock,
                     true,
                     w - 24,
                 );
                 py += 26;
             }
             for (lbl, p) in paths {
-                c.fill_rect(x + 12, py, w - 92, 24, COL_PANEL2);
-                c.stroke_rect(x + 12, py, w - 92, 24, COL_BORDER);
+                c.fill_rect(x + 12, py, w - 92, 24, th.panel2);
+                c.stroke_rect(x + 12, py, w - 92, 24, th.border);
                 let row_txt = format!("[{}] {}", lbl, p);
-                c.text(x + 18, py + 16, &row_txt, COL_INK, false, w - 104);
+                c.text(x + 18, py + 16, &row_txt, th.ink, false, w - 104);
                 c.chip(
                     x + w - 72,
                     py + 1,
                     "Copy",
                     false,
-                    COL_ACCENT,
+                    th.accent,
                     HitAction::CopyPath(p.to_string()),
                 );
                 py += 30;
@@ -1071,14 +1262,14 @@ fn render_right_pane<S: DrawSurface>(
             if let Some(ref hp) = it.hot_path {
                 right_nodes.push((
                     format!("HOT: {}", hp),
-                    COL_HOT,
+                    th.hot,
                     it.linked_workspaces.first().cloned(),
                 ));
             }
             if let Some(ref wp) = it.warm_path {
                 right_nodes.push((
                     format!("WARM: {}", wp),
-                    COL_WARM,
+                    th.warm,
                     it.linked_workspaces.first().cloned(),
                 ));
             }
@@ -1088,7 +1279,7 @@ fn render_right_pane<S: DrawSurface>(
                     .get(rid)
                     .map(|r| format!("repo: {}", r.name))
                     .unwrap_or_else(|| rid.clone());
-                right_nodes.push((lbl, COL_REPO, Some(rid.clone())));
+                right_nodes.push((lbl, th.repo, Some(rid.clone())));
             }
             let mut left_nodes: Vec<(String, u32, Option<String>)> = Vec::new();
             for cid in it.linked_components.iter().take(4) {
@@ -1097,18 +1288,18 @@ fn render_right_pane<S: DrawSurface>(
                     .get(cid)
                     .map(|r| format!("comp: {}", r.name))
                     .unwrap_or_else(|| cid.clone());
-                left_nodes.push((lbl, COL_COMP, Some(cid.clone())));
+                left_nodes.push((lbl, th.comp, Some(cid.clone())));
             }
 
             let rows_n = right_nodes.len().max(left_nodes.len()).max(1) as i32;
             let topo_h = (rows_n * 40 + 64).max(150);
-            c.fill_rect(x, ty, w, topo_h, COL_PANEL);
-            c.stroke_rect(x, ty, w, topo_h, COL_BORDER);
+            c.fill_rect(x, ty, w, topo_h, th.panel);
+            c.stroke_rect(x, ty, w, topo_h, th.border);
             c.text(
                 x + 12,
                 ty + 22,
                 "RELATIONSHIP TOPOLOGY (click connected node to jump)",
-                COL_INK,
+                th.ink,
                 true,
                 w - 24,
             );
@@ -1123,9 +1314,9 @@ fn render_right_pane<S: DrawSurface>(
             for (i, (lbl, col, target)) in left_nodes.iter().enumerate() {
                 let ny = ty + 42 + (i as i32) * 38;
                 c.line(lx + box_w, ny + 14, cx, cy + 20, *col);
-                c.fill_rect(lx, ny, box_w, 28, COL_PANEL2);
+                c.fill_rect(lx, ny, box_w, 28, th.panel2);
                 c.stroke_rect(lx, ny, box_w, 28, *col);
-                c.text(lx + 6, ny + 18, lbl, COL_INK, false, box_w - 12);
+                c.text(lx + 6, ny + 18, lbl, th.ink, false, box_w - 12);
                 if let Some(tid) = target {
                     c.hit(lx, ny, box_w, 28, HitAction::JumpItem(tid.clone()));
                 }
@@ -1135,20 +1326,20 @@ fn render_right_pane<S: DrawSurface>(
             for (i, (lbl, col, target)) in right_nodes.iter().enumerate() {
                 let ny = ty + 42 + (i as i32) * 38;
                 c.line(cx + box_w, cy + 20, rx, ny + 14, *col);
-                c.fill_rect(rx, ny, box_w, 28, COL_PANEL2);
+                c.fill_rect(rx, ny, box_w, 28, th.panel2);
                 c.stroke_rect(rx, ny, box_w, 28, *col);
-                c.text(rx + 6, ny + 18, lbl, COL_INK, false, box_w - 12);
+                c.text(rx + 6, ny + 18, lbl, th.ink, false, box_w - 12);
                 if let Some(tid) = target {
                     c.hit(rx, ny, box_w, 28, HitAction::JumpItem(tid.clone()));
                 }
             }
 
             // Draw center node
-            c.fill_rect(cx, cy, box_w, 40, COL_BG);
-            c.stroke_rect(cx, cy, box_w, 40, kind_color(it.kind));
-            c.text(cx + 8, cy + 17, &it.name, COL_INK, true, box_w - 16);
+            c.fill_rect(cx, cy, box_w, 40, th.bg);
+            c.stroke_rect(cx, cy, box_w, 40, th.kind_color(it.kind));
+            c.text(cx + 8, cy + 17, &it.name, th.ink, true, box_w - 16);
             let csub = format!("{} / {}", it.kind.as_str(), it.domain);
-            c.text(cx + 8, cy + 33, &csub, kind_color(it.kind), false, box_w - 16);
+            c.text(cx + 8, cy + 33, &csub, th.kind_color(it.kind), false, box_w - 16);
         }
     }
 }

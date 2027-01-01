@@ -15,7 +15,10 @@ use dcue::commands::{
     },
     doctor::{print_doctor_report, run_doctor},
     gc::{print_gc_report, run_gc, GcMode, GcOptions},
-    gui::{focus_existing_gui_if_running, has_gui_display, run_native_gui, spawn_detached_gui},
+    gui::{
+        focus_existing_gui_if_running, has_gui_display, run_embed_gui, run_native_gui,
+        spawn_detached_gui, EmbedOptions,
+    },
     init::{print_init_report, run_init, InitOptions},
     path::resolve_project_path,
     repo::{
@@ -93,6 +96,26 @@ struct Cli {
     /// Internal flag used by the detached native GUI child process
     #[arg(long, hide = true, default_value_t = false)]
     gui_fg: bool,
+
+    /// Run headless in Lico Embedded Tab Protocol v1 mode (stdin NDJSON / stdout XRGB32 frames)
+    #[arg(long, default_value_t = false)]
+    embed: bool,
+
+    /// Initial physical framebuffer width for `--embed` mode
+    #[arg(long, default_value_t = 1200)]
+    width: u32,
+
+    /// Initial physical framebuffer height for `--embed` mode
+    #[arg(long, default_value_t = 800)]
+    height: u32,
+
+    /// Display scale factor for `--embed` mode
+    #[arg(long, default_value_t = 1.0)]
+    scale: f64,
+
+    /// Initial color theme (`dark` or `light`) for `--embed` mode
+    #[arg(long, default_value = "dark")]
+    theme: String,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -762,6 +785,25 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+
+    if cli.embed && cli.command.is_none() {
+        let ctx = RuntimeContext::load(
+            cli.registry.as_deref(),
+            cli.hot_root.as_deref(),
+            cli.warm_root.as_deref(),
+            cli.jobs,
+        )?;
+        run_embed_gui(
+            ctx,
+            EmbedOptions {
+                width: cli.width,
+                height: cli.height,
+                scale: cli.scale,
+                theme: cli.theme,
+            },
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
 
     if cli.web && cli.command.is_none() {
         let ctx = RuntimeContext::load(

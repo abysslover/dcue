@@ -259,11 +259,41 @@ extern "system" {
     fn KillTimer(hwnd: Hwnd, id: usize) -> Bool;
 }
 
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: Dword,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: Dword,
+    bi_size_image: Dword,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: Dword,
+    bi_clr_important: Dword,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [Dword; 1],
+}
+
 #[link(name = "gdi32")]
 extern "system" {
     fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
     fn DeleteDC(hdc: Hdc) -> Bool;
     fn CreateCompatibleBitmap(hdc: Hdc, w: i32, h: i32) -> Hbitmap;
+    fn CreateDIBSection(
+        hdc: Hdc,
+        pbmi: *const BitmapInfo,
+        usage: Uint,
+        ppv_bits: *mut *mut c_void,
+        h_section: *mut c_void,
+        offset: Dword,
+    ) -> Hbitmap;
+    fn GdiFlush() -> Bool;
     fn SelectObject(hdc: Hdc, obj: Hgdiobj) -> Hgdiobj;
     fn DeleteObject(obj: Hgdiobj) -> Bool;
     fn BitBlt(
@@ -1121,5 +1151,101 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: Uint, wp: Wparam, lp: Lparam
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Renders a single frame offscreen into a 32-bit XRGB (`0xFFRRGGBB`) pixel buffer using Win32
+/// GDI ClearType (`CreateDIBSection`) with zero OS windows created (for `--embed` mode).
+pub(super) fn render_offscreen_dib(
+    st: &GuiState,
+    phys_w: u32,
+    phys_h: u32,
+    scale: f64,
+    out_pixels: &mut Vec<u32>,
+) -> Option<Vec<HitBox>> {
+    let pw = phys_w.clamp(1, 8192) as i32;
+    let ph = phys_h.clamp(1, 8192) as i32;
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let dpi = ((BASE_DPI as f64) * s).round().clamp(MIN_DPI as f64, MAX_DPI as f64) as i32;
+    let log_w = ((pw as f64) / s).round().max(1.0) as i32;
+    let log_h = ((ph as f64) / s).round().max(1.0) as i32;
+
+    unsafe {
+        let mem_dc = CreateCompatibleDC(ptr::null_mut());
+        if mem_dc.is_null() {
+            return None;
+        }
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as Dword,
+                bi_width: pw,
+                bi_height: -ph, // top-down DIB
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0, // BI_RGB
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let mut bits: *mut c_void = ptr::null_mut();
+        let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, ptr::null_mut(), 0);
+        if dib.is_null() || bits.is_null() {
+            if !dib.is_null() {
+                let _ = DeleteObject(dib);
+            }
+            let _ = DeleteDC(mem_dc);
+            return None;
+        }
+        let old_bmp = SelectObject(mem_dc, dib);
+        let _ = SetBkMode(mem_dc, TRANSPARENT);
+
+        let font_px = scale_px(13, dpi).max(11);
+        let font_reg = make_font(font_px, FW_NORMAL);
+        let font_bold = make_font(font_px, FW_BOLD);
+        let mut gdi = GdiCache::new();
+        let mut wide_buf = Vec::new();
+
+        let hits = {
+            let mut surf = WinSurface {
+                hdc: mem_dc,
+                dpi,
+                font_reg,
+                font_bold,
+                gdi: &mut gdi,
+                wide_buf: &mut wide_buf,
+            };
+            let mut canvas = ui::Canvas::new(&mut surf);
+            ui::render_frame(&mut canvas, st, log_w, log_h);
+            canvas.hits
+        };
+
+        let _ = GdiFlush();
+        let total = (pw as usize) * (ph as usize);
+        let src = std::slice::from_raw_parts(bits as *const u32, total);
+        out_pixels.clear();
+        out_pixels.reserve(total);
+        for &px in src {
+            out_pixels.push(px | 0xff00_0000);
+        }
+
+        gdi.clear();
+        if !font_reg.is_null() {
+            let _ = DeleteObject(font_reg);
+        }
+        if !font_bold.is_null() {
+            let _ = DeleteObject(font_bold);
+        }
+        let _ = SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(dib);
+        let _ = DeleteDC(mem_dc);
+        Some(hits)
     }
 }
