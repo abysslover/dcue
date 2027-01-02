@@ -3,6 +3,10 @@ use clap::{Args, Parser, Subcommand};
 use dcue::commands::{
     archive::{print_archive_plan, run_archive, ArchiveOptions, ArchiveSlot},
     audit::{print_audit_report, run_audit},
+    broker::{
+        print_broker_path, print_broker_response, run_broker_path, run_broker_query,
+        run_broker_serve, run_broker_status, BrokerQueryOptions, BrokerRequest, BrokerServeOptions,
+    },
     catalog::{
         print_catalog_build_report, print_catalog_query_result, run_catalog_build,
         run_catalog_list, run_catalog_search, CatalogBuildOptions, CatalogFilter, CatalogKind,
@@ -18,6 +22,11 @@ use dcue::commands::{
     gui::{
         focus_existing_gui_if_running, has_gui_display, run_embed_gui, run_native_gui,
         spawn_detached_gui, EmbedOptions,
+    },
+    index::{
+        print_index_build_report, print_index_path_report, print_index_status_report,
+        print_search_response, run_index_build, run_index_path, run_index_status, run_search,
+        IndexBuildOptions, SearchMode, SearchOptions,
     },
     init::{print_init_report, run_init, InitOptions},
     path::resolve_project_path,
@@ -37,6 +46,12 @@ use dcue::commands::{
     },
     status::{print_status_report, run_status, StatusTierFilter},
     sync::{print_sync_report, run_sync},
+    third_party::{
+        print_third_party_audit_report, print_third_party_list_result,
+        print_third_party_promote_report, print_third_party_scan_report, run_third_party_audit,
+        run_third_party_list, run_third_party_promote, run_third_party_scan, ThirdPartyKind,
+        ThirdPartyLifecycle, ThirdPartyListFilter, ThirdPartyPromoteOptions, ThirdPartyScanOptions,
+    },
     tier::{print_tier_move_report, run_tier_move, TierMoveOptions},
     tree::{print_tree_snapshot, run_tree, TreeOptions},
     web::{run_web_server_blocking, write_static_html, WebServerOptions},
@@ -177,6 +192,19 @@ enum Commands {
 
     /// Inspect or launch a dcue-worker Lico agent session to reorganize local or remote SSH disks (dry-run .md plan -> approval)
     Worker(WorkerArgs),
+
+    /// Build, inspect, or locate the hybrid fulltext + quantized vector search index (search_index.dcui)
+    Index(IndexArgs),
+
+    /// Hybrid BM25 fulltext + vector similarity search across projects, docs, datasets, models, repos, and third_party concepts
+    Search(SearchArgs),
+
+    /// Discover, list, audit, and promote third_party concepts, repos, apps, and docs into dcue
+    #[command(name = "third-party")]
+    ThirdParty(ThirdPartyArgs),
+
+    /// Serve or query the low-RSS NDJSON IPC broker (Unix catalog.sock / Windows Named Pipe) for Lico and agents
+    Broker(BrokerArgs),
 }
 
 #[derive(Args)]
@@ -597,6 +625,218 @@ struct FindArgs {
     /// Output matched entries as JSON
     #[arg(long, default_value_t = false)]
     json: bool,
+}
+
+#[derive(Args)]
+struct IndexArgs {
+    #[command(subcommand)]
+    action: IndexSubcommand,
+}
+
+#[derive(Subcommand)]
+enum IndexSubcommand {
+    /// Build compact binary search_index.dcui (BM25 + quantized i8 vectors) across catalog, docs, third_party, and federated hosts
+    Build {
+        /// Write search_index.dcui to registry directory (default is dry-run)
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        /// Optional OpenAI-compatible HTTP /v1/embeddings endpoint (default: offline local-hybrid-v1)
+        #[arg(long)]
+        embed_url: Option<String>,
+        /// Optional embedding model name when --embed-url is set
+        #[arg(long)]
+        embed_model: Option<String>,
+        /// Vector dimension for local-hybrid-v1 (default: 256)
+        #[arg(long)]
+        vec_dim: Option<usize>,
+        /// Output JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show search_index.dcui validity, doc/vocab counts, vector dim, size, and staleness
+    Status {
+        /// Output JSON status
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Print canonical index, catalog, third_party, and federated hosts paths for agents and Lico
+    Path {
+        /// Output JSON path metadata
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// Search query (one or more keywords or natural-language phrases)
+    #[arg(required = true, num_args = 1..)]
+    query: Vec<String>,
+    /// Retrieval mode: hybrid (BM25 + vector RRF), fulltext, or vector
+    #[arg(long, value_enum, default_value_t = SearchMode::Hybrid)]
+    mode: SearchMode,
+    /// Filter by kind (code, workspace, dataset, model, repo, component, third_party, etc.)
+    #[arg(long)]
+    kind: Option<String>,
+    /// Filter by domain slug
+    #[arg(long)]
+    domain: Option<String>,
+    /// Filter by host identifier (local or SSH host alias matching ncue)
+    #[arg(long)]
+    host: Option<String>,
+    /// Filter by storage tier (hot, warm, remote, code)
+    #[arg(long)]
+    tier: Option<String>,
+    /// Filter by model quantization (BF16, FP8, NVFP4, FITQ, GGUF, AWQ, INT8, INT4, FP16)
+    #[arg(long)]
+    quantization: Option<String>,
+    /// Filter by category
+    #[arg(long)]
+    category: Option<String>,
+    /// Max results to return (default: 15)
+    #[arg(long, default_value_t = 15)]
+    top_k: usize,
+    /// Optional OpenAI-compatible HTTP /v1/embeddings endpoint for query embedding
+    #[arg(long)]
+    embed_url: Option<String>,
+    /// Optional embedding model name for --embed-url
+    #[arg(long)]
+    embed_model: Option<String>,
+    /// Output JSON search response
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct ThirdPartyArgs {
+    #[command(subcommand)]
+    action: ThirdPartySubcommand,
+}
+
+#[derive(Subcommand)]
+enum ThirdPartySubcommand {
+    /// Scan managed projects and central third_party trees to classify repos, apps, concepts, papers, and duplicates
+    Scan {
+        /// Persist <registry_dir>/third_party.json (default is dry-run)
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        /// Output JSON scan report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List third_party entries from third_party.json (or live scan)
+    List {
+        /// Filter by kind (git-repo, vendored-source, prebuilt-app, concept-doc, paper, video-note, model-or-dataset, other)
+        #[arg(long, value_enum)]
+        kind: Option<ThirdPartyKind>,
+        /// Filter by lifecycle status (adopted, cherry-pick, study, eval, archived, untracked)
+        #[arg(long, value_enum)]
+        status: Option<ThirdPartyLifecycle>,
+        /// Filter by domain
+        #[arg(long)]
+        domain: Option<String>,
+        /// Optional substring query across name, path, summary, tags, and origin URL
+        #[arg(long)]
+        query: Option<String>,
+        /// Show only cross-project duplicate groups
+        #[arg(long, default_value_t = false)]
+        duplicates_only: bool,
+        /// Max rows to display
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Output JSON result
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Audit third_party hygiene (broken symlinks, untracked local clones, duplicate copies, misplaced weights)
+    Audit {
+        /// Output JSON audit report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Plan or apply phased promotion of a third_party entry into managed registry metadata (dry-run by default)
+    Promote {
+        /// Target entry ID, name, or path
+        target: String,
+        /// New lifecycle status (default: adopted)
+        #[arg(long, value_enum)]
+        status: Option<ThirdPartyLifecycle>,
+        /// Optional category override
+        #[arg(long)]
+        category: Option<String>,
+        /// Optional concept summary override
+        #[arg(long)]
+        summary: Option<String>,
+        /// Additional concept tag(s) (repeatable)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Suggested topic for `dcue repo add` centralization plan
+        #[arg(long)]
+        topic: Option<String>,
+        /// Suggested scope for `dcue repo add` centralization plan
+        #[arg(long)]
+        scope: Option<String>,
+        /// Persist updated metadata to third_party.json (default is dry-run)
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        /// Output JSON promote report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct BrokerArgs {
+    #[command(subcommand)]
+    action: BrokerSubcommand,
+}
+
+#[derive(Subcommand)]
+enum BrokerSubcommand {
+    /// Run the foreground low-RSS NDJSON IPC broker (Unix catalog.sock / Windows Named Pipe)
+    Serve {
+        /// Override socket path (Unix) or Named Pipe path (Windows)
+        #[arg(long, alias = "socket")]
+        endpoint: Option<String>,
+        /// Optional max request count before clean exit (useful for bounded verification)
+        #[arg(long)]
+        max_requests: Option<usize>,
+        /// Output JSON serve report on exit
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Send a single NDJSON request to the running broker (falls back transparently to direct read unless --no-fallback)
+    Query {
+        /// Raw JSON request (e.g. `{"op":"status"}` or `{"op":"models","quantization":"FP8"}`) or shorthand op name (`status`, `index_path`, `models`, `datasets`, `third_party`, `shutdown`)
+        request: String,
+        /// Override socket/pipe endpoint
+        #[arg(long, alias = "socket")]
+        endpoint: Option<String>,
+        /// Fail instead of falling back to direct local read if broker daemon is not running
+        #[arg(long, default_value_t = false)]
+        no_fallback: bool,
+        /// Output compact JSON (default: pretty JSON with --json)
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
+    /// Query broker and SW catalog/index status
+    Status {
+        /// Override socket/pipe endpoint
+        #[arg(long, alias = "socket")]
+        endpoint: Option<String>,
+        /// Output JSON status
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Print canonical broker endpoint, transport, and catalog/index/third_party file paths
+    Path {
+        /// Override socket/pipe endpoint
+        #[arg(long, alias = "socket")]
+        endpoint: Option<String>,
+        /// Output JSON path metadata
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -1365,6 +1605,241 @@ fn run() -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Index(args) => match args.action {
+            IndexSubcommand::Build {
+                apply,
+                embed_url,
+                embed_model,
+                vec_dim,
+                json,
+            } => {
+                let report = run_index_build(
+                    &ctx,
+                    &IndexBuildOptions {
+                        apply,
+                        embed_url,
+                        embed_model,
+                        vec_dim,
+                    },
+                )?;
+                print_index_build_report(&report, json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            IndexSubcommand::Status { json } => {
+                let report = run_index_status(&ctx)?;
+                print_index_status_report(&report, json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            IndexSubcommand::Path { json } => {
+                let report = run_index_path(&ctx)?;
+                print_index_path_report(&report, json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Commands::Search(args) => {
+            let joined = args.query.join(" ");
+            let resp = run_search(
+                &ctx,
+                &SearchOptions {
+                    query: joined,
+                    mode: args.mode,
+                    kind: args.kind,
+                    domain: args.domain,
+                    host: args.host,
+                    tier: args.tier,
+                    quantization: args.quantization,
+                    category: args.category,
+                    top_k: args.top_k.max(1),
+                    embed_url: args.embed_url,
+                    embed_model: args.embed_model,
+                },
+            )?;
+            print_search_response(&resp, args.json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::ThirdParty(args) => match args.action {
+            ThirdPartySubcommand::Scan { apply, json } => {
+                let report = run_third_party_scan(&ctx, &ThirdPartyScanOptions { apply })?;
+                print_third_party_scan_report(&report, json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            ThirdPartySubcommand::List {
+                kind,
+                status,
+                domain,
+                query,
+                duplicates_only,
+                limit,
+                json,
+            } => {
+                let res = run_third_party_list(
+                    &ctx,
+                    &ThirdPartyListFilter {
+                        kind,
+                        status,
+                        domain,
+                        query,
+                        duplicates_only,
+                        limit,
+                    },
+                )?;
+                print_third_party_list_result(&res, json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            ThirdPartySubcommand::Audit { json } => {
+                let report = run_third_party_audit(&ctx)?;
+                print_third_party_audit_report(&report, json)?;
+                if report.error_count > 0 {
+                    Ok(ExitCode::from(1))
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+            ThirdPartySubcommand::Promote {
+                target,
+                status,
+                category,
+                summary,
+                tags,
+                topic,
+                scope,
+                apply,
+                json,
+            } => {
+                let report = run_third_party_promote(
+                    &ctx,
+                    &ThirdPartyPromoteOptions {
+                        target,
+                        status,
+                        category,
+                        summary,
+                        tags,
+                        topic,
+                        scope,
+                        apply,
+                    },
+                )?;
+                print_third_party_promote_report(&report, json)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Commands::Broker(args) => match args.action {
+            BrokerSubcommand::Serve {
+                endpoint,
+                max_requests,
+                json,
+            } => {
+                let report = run_broker_serve(
+                    &ctx,
+                    &BrokerServeOptions {
+                        endpoint,
+                        search_backend: None,
+                        max_requests,
+                    },
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "dcue broker stopped ({}): handled {} request(s), shutdown={}",
+                        report.endpoint, report.requests_handled, report.shutdown_requested
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            BrokerSubcommand::Query {
+                request,
+                endpoint,
+                no_fallback,
+                json,
+            } => {
+                let req = parse_broker_request_arg(&request)?;
+                let resp = run_broker_query(
+                    &ctx,
+                    &req,
+                    &BrokerQueryOptions {
+                        endpoint,
+                        allow_direct_fallback: !no_fallback,
+                        search_backend: None,
+                        timeout_ms: 2_000,
+                    },
+                )?;
+                print_broker_response(&resp, json);
+                if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                    Ok(ExitCode::from(1))
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+            BrokerSubcommand::Status { endpoint, json } => {
+                let resp = run_broker_status(
+                    &ctx,
+                    &BrokerQueryOptions {
+                        endpoint,
+                        allow_direct_fallback: true,
+                        search_backend: None,
+                        timeout_ms: 2_000,
+                    },
+                )?;
+                print_broker_response(&resp, json);
+                Ok(ExitCode::SUCCESS)
+            }
+            BrokerSubcommand::Path { endpoint, json } => {
+                let info = run_broker_path(
+                    &ctx,
+                    &BrokerQueryOptions {
+                        endpoint,
+                        allow_direct_fallback: true,
+                        search_backend: None,
+                        timeout_ms: 2_000,
+                    },
+                )?;
+                print_broker_path(&info, json);
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+    }
+}
+
+fn parse_broker_request_arg(raw: &str) -> Result<BrokerRequest> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return Ok(serde_json::from_str::<BrokerRequest>(trimmed)?);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "status" => Ok(BrokerRequest::Status),
+        "index_path" | "index-path" | "path" => Ok(BrokerRequest::IndexPath),
+        "models" => Ok(BrokerRequest::Models {
+            query: None,
+            host: None,
+            quantization: None,
+            category: None,
+            limit: None,
+        }),
+        "datasets" => Ok(BrokerRequest::Datasets {
+            query: None,
+            host: None,
+            domain: None,
+            limit: None,
+        }),
+        "third_party" | "third-party" => Ok(BrokerRequest::ThirdParty {
+            query: None,
+            kind: None,
+            status: None,
+            duplicates_only: false,
+            limit: None,
+        }),
+        "list" => Ok(BrokerRequest::List {
+            kind: None,
+            domain: None,
+            host: None,
+            limit: None,
+        }),
+        "shutdown" => Ok(BrokerRequest::Shutdown),
+        _ => anyhow::bail!(
+            "invalid broker request '{}': pass JSON (e.g. '{{\"op\":\"status\"}}') or shorthand op (status, index_path, list, models, datasets, third_party, shutdown)",
+            raw
+        ),
     }
 }
 

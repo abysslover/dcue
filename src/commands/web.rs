@@ -1,6 +1,11 @@
+use crate::commands::index::{run_index_status, run_search, SearchMode, SearchOptions};
 use crate::commands::ssh::{
     discover_ssh_hosts, probe_local_mounts, sort_probes, RawMountInfo, SshHostEntry, SshHostProbe,
     SshPool,
+};
+use crate::commands::third_party::{
+    run_third_party_audit, run_third_party_list, ThirdPartyKind, ThirdPartyLifecycle,
+    ThirdPartyListFilter,
 };
 use crate::commands::tree::{list_dir_lazy, run_tree, LazyDirListing, TreeOptions, TreeSnapshot};
 use crate::commands::worker::{dispatch_dcue_worker, WorkerStartOptions};
@@ -391,6 +396,159 @@ fn handle_connection(mut stream: TcpStream, state: &SharedWebState) -> Result<()
                 Vec::new()
             } else {
                 serde_json::to_vec(&snap.doctor)?
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                "",
+                &bytes,
+            )?;
+        }
+        "/api/v0/dcue/index/status" => {
+            let report = run_index_status(&state.ctx)?;
+            let bytes = if method == "HEAD" {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&report)?
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                "",
+                &bytes,
+            )?;
+        }
+        "/api/v0/dcue/search" => {
+            let q = query_param(query, "q")
+                .or_else(|| query_param(query, "query"))
+                .map(percent_decode)
+                .unwrap_or_default();
+            if q.trim().is_empty() {
+                let body = b"{\"error\":\"missing q query parameter\"}";
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    "",
+                    if method == "HEAD" { &[] } else { body },
+                )?;
+                return Ok(());
+            }
+            let mode = match query_param(query, "mode")
+                .map(percent_decode)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "fulltext" => SearchMode::Fulltext,
+                "vector" => SearchMode::Vector,
+                _ => SearchMode::Hybrid,
+            };
+            let top_k = query_param(query, "top_k")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(15)
+                .clamp(1, 200);
+            let resp = run_search(
+                &state.ctx,
+                &SearchOptions {
+                    query: q,
+                    mode,
+                    kind: query_param(query, "kind")
+                        .map(percent_decode)
+                        .filter(|s| !s.trim().is_empty()),
+                    domain: query_param(query, "domain")
+                        .map(percent_decode)
+                        .filter(|s| !s.trim().is_empty()),
+                    host: query_param(query, "host")
+                        .map(percent_decode)
+                        .filter(|s| !s.trim().is_empty()),
+                    tier: query_param(query, "tier")
+                        .map(percent_decode)
+                        .filter(|s| !s.trim().is_empty()),
+                    quantization: query_param(query, "quantization")
+                        .map(percent_decode)
+                        .filter(|s| !s.trim().is_empty()),
+                    category: query_param(query, "category")
+                        .map(percent_decode)
+                        .filter(|s| !s.trim().is_empty()),
+                    top_k,
+                    embed_url: None,
+                    embed_model: None,
+                },
+            )?;
+            let bytes = if method == "HEAD" {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&resp)?
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                "",
+                &bytes,
+            )?;
+        }
+        "/api/v0/dcue/third-party" => {
+            let kind = query_param(query, "kind")
+                .map(percent_decode)
+                .and_then(|s| {
+                    serde_json::from_str::<ThirdPartyKind>(&format!(
+                        "\"{}\"",
+                        s.trim().to_ascii_lowercase()
+                    ))
+                    .ok()
+                });
+            let status = query_param(query, "status")
+                .map(percent_decode)
+                .and_then(|s| {
+                    serde_json::from_str::<ThirdPartyLifecycle>(&format!(
+                        "\"{}\"",
+                        s.trim().to_ascii_lowercase()
+                    ))
+                    .ok()
+                });
+            let duplicates_only = query_param(query, "duplicates_only")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let limit = query_param(query, "limit").and_then(|v| v.parse::<usize>().ok());
+            let res = run_third_party_list(
+                &state.ctx,
+                &ThirdPartyListFilter {
+                    kind,
+                    status,
+                    domain: query_param(query, "domain")
+                        .map(percent_decode)
+                        .filter(|s| !s.trim().is_empty()),
+                    query: query_param(query, "q")
+                        .map(percent_decode)
+                        .filter(|s| !s.trim().is_empty()),
+                    duplicates_only,
+                    limit,
+                },
+            )?;
+            let bytes = if method == "HEAD" {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&res)?
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                "",
+                &bytes,
+            )?;
+        }
+        "/api/v0/dcue/third-party/audit" => {
+            let report = run_third_party_audit(&state.ctx)?;
+            let bytes = if method == "HEAD" {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&report)?
             };
             write_response(
                 &mut stream,

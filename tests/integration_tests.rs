@@ -11,13 +11,16 @@ use dcue::commands::{
 };
 use dcue::fs_utils::{parse_human_size, sha256_file_streaming};
 use dcue::registry::{
-    load_domain_registry, load_manifest, save_domain_registry, save_manifest, write_receipt,
-    RuntimeContext,
+    load_domain_registry, load_manifest, save_domain_registry, write_receipt, RuntimeContext,
 };
+#[cfg(unix)]
+use dcue::registry::save_manifest;
 use dcue::schema::{
-    ArchiveReceipt, Domain, DomainRegistry, PolicyConfig, ProjectStatus, Sensitivity,
-    SharedAsset, SharedDataset, SharedRegistry, Slot, Tier, SCHEMA_VERSION, STANDARD_SLOTS,
+    ArchiveReceipt, Domain, DomainRegistry, PolicyConfig, Sensitivity, SharedAsset, SharedDataset,
+    SharedRegistry, Slot, Tier, SCHEMA_VERSION, STANDARD_SLOTS,
 };
+#[cfg(unix)]
+use dcue::schema::ProjectStatus;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -285,6 +288,7 @@ fn test_init_rejects_invalid_project_ids() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_doctor_and_sync_reconcile_drift() {
     let env = TestEnv::new();
@@ -1006,15 +1010,19 @@ fn test_init_adopt_in_place_and_with_compat_symlink() {
     let doc_ok = run_doctor(&env.ctx).unwrap();
     assert_eq!(doc_ok.error_count(), 0, "findings: {:?}", doc_ok.findings);
 
-    fs::remove_file(&legacy_reloc).unwrap();
-    std::os::unix::fs::symlink(env._tmp.path().join("missing-target"), &legacy_reloc).unwrap();
-    let doc_bad = run_doctor(&env.ctx).unwrap();
-    assert!(doc_bad
-        .findings
-        .iter()
-        .any(|f| f.category == "compat_symlink"));
+    #[cfg(unix)]
+    {
+        fs::remove_file(&legacy_reloc).unwrap();
+        std::os::unix::fs::symlink(env._tmp.path().join("missing-target"), &legacy_reloc).unwrap();
+        let doc_bad = run_doctor(&env.ctx).unwrap();
+        assert!(doc_bad
+            .findings
+            .iter()
+            .any(|f| f.category == "compat_symlink"));
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_doctor_env_symlinks_and_shared_models_symlink() {
     let env = TestEnv::new();

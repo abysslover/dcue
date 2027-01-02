@@ -24,6 +24,9 @@ install -m 0755 dcue-linux-x86_64 ~/.local/bin/dcue
 
 - `dcue setup [--code-root <DIR>] [--attach-lico] [--apply]`: bootstraps `~/.config/dcue/config.toml`, `policy.toml`, initial catalog, and optional Lico integration.
 - `dcue find <query>` / `dcue catalog {build,list,search}`: `<10ms` local catalog discovery across code, workspaces, datasets, models, archives, assets, components, repos, runtimes, and installers.
+- `dcue index {build,status,path}` / `dcue search <query> [--mode hybrid|fulltext|vector]`: compact binary `search_index.dcui` combining BM25 fulltext + quantized `i8` vector similarity (RRF hybrid ranking, offline `local-hybrid-v1` + optional OpenAI-compatible `/v1/embeddings`, Korean/CJK + ASCII/camelCase/snake_case tokenizer).
+- `dcue third-party {scan,list,audit,promote}`: discover, classify, deduplicate, audit, and promote `third_party/` concepts, repos, apps, papers, and notes into `<registry_dir>/third_party.json` and `dcue doctor`.
+- `dcue broker {serve,query,status,path}`: low-RSS mtime-validated NDJSON v1 IPC broker over Unix domain socket (`catalog.sock`) or Windows Named Pipe (`\\.\pipe\dcue-catalog-*`) with transparent direct fallback and `host` key alignment for `ncue` + Lico.
 - `dcue tree [--domain ...] [--kind ...] [--json] [--html <PATH>]`: hierarchical project tree, storage tier usage, doctor health, and relationship graph.
 - `dcue init <domain> <project_id> [--code <DIR>] [--tier hot|warm|both] [--apply]`: initializes managed `inputs/runs/deliverables/scratch/cache` workspaces and manifests.
 - `dcue path <domain>/<project_id> [--tier ...] [--slot ...]`: prints canonical path for scripts and AI agents.
@@ -57,7 +60,9 @@ All domains, roots, budgets, remotes, and custom catalog scan trees (`code_trees
 ## Lico Integration
 
 - **Compact plugin (`dcue setup --attach-lico --apply`)**: writes `~/.config/lico/catalog.json` (`0600`, symlink-safe) so Lico agents query `dcue find` instead of running slow recursive `find` scans.
-- **Structured UI feed (`dcue tree --json` & `GET /api/v0/dcue/tree`)**: exposes the full tree, tier bars, doctor health, and relationship edges, plus `GET /api/v0/dcue/ls?path=...` for safe lazy directory loading (returns `403` for restricted or out-of-root paths) and `frame-ancestors 'self' http://127.0.0.1:* http://localhost:*` CSP headers for embedded localhost views.
+- **Native Embedded Tab (`dcue --embed`)**: renders directly inside a Lico tab over LCEM v1 (`stdin` NDJSON / `stdout` XRGB32 frames, Dark/Light theme sync, zero idle CPU when parked).
+- **SW Catalog Broker (`dcue broker {serve,query,status,path}` & `dcue index path`)**: exposes sub-millisecond mtime-cached NDJSON v1 queries (`status`, `index_path`, `list`, `find`, `search` over `DCUI` hybrid index, `models` with quantization filtering, `datasets`, `third_party`) on Unix domain socket or Windows Named Pipe for `mcp__lico__catalog` + `ncue` HW/SW join.
+- **Structured HTTP API (`dcue tree --json` & `dcue --web`)**: exposes `/api/v0/dcue/{health,tree,doctor,hosts,ls,search,index/status,third-party,third-party/audit}` with `frame-ancestors 'self' http://127.0.0.1:* http://localhost:*` CSP headers and `403` guards for restricted paths.
 
 ## Build from Source
 

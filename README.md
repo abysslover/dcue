@@ -33,12 +33,12 @@ Run `dcue --web` to inspect interactive SVG Bezier links connecting code repos, 
 ## Use it from a terminal or script
 
 ```sh
-dcue find my-project   # <10ms catalog search (replaces recursive find)
-dcue tree --json       # Structured project tree + storage + topology snapshot
-dcue doctor            # Verify managed roots, manifests, and symlinks
-dcue gc                # Safe reproducible-cache GC (dry-run by default)
-dcue repo list         # Centralized reference repo index & live links
-dcue comp check .      # 3-split component guardrails & SHA-256 trust receipts
+dcue find my-project       # <10ms catalog search (replaces recursive find)
+dcue index build --apply   # Build compact BM25 + quantized vector index (DCUI)
+dcue search "avatar fp8"   # Hybrid fulltext + vector RRF search across SW assets
+dcue third-party scan      # Discover/classify/audit third_party concepts & repos
+dcue broker path --json    # Canonical catalog/index/socket/named-pipe contract
+dcue tree --json           # Structured project tree + storage + topology
 ```
 
 ## More
@@ -47,7 +47,8 @@ dcue comp check .      # 3-split component guardrails & SHA-256 trust receipts
 |---|---|
 | configure domains, roots, and policy.toml | [Guide / Configuration](doc/guide.md#configuration) |
 | see every CLI command and GUI shortcut | [Guide / Commands & Shortcuts](doc/guide.md#commands-and-shortcuts) |
-| connect dcue to Lico (`catalog.json` / `--web`) | [Guide / Lico Integration](doc/guide.md#lico-integration) |
+| connect dcue to Lico (`--embed` / `broker` / `--web`) | [Guide / Lico Integration](doc/guide.md#lico-integration) |
+| view the HW/SW architecture roadmap | [Roadmap](doc/roadmap.md) |
 | build from source and verify checksums | [Guide / Build](doc/guide.md#build-from-source) |
 | support the project | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 

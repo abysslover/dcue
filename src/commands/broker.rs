@@ -10,6 +10,7 @@
 use crate::commands::catalog::{
     catalog_json_path, load_or_build_catalog, CatalogDocument, CatalogEntry, CatalogKind,
 };
+use crate::commands::index::{LoadedSearchIndex, SearchMode, SearchOptions};
 use crate::fs_utils::format_bytes;
 use crate::registry::RuntimeContext;
 use anyhow::{bail, Context, Result};
@@ -374,6 +375,8 @@ pub struct BrokerState {
     third_party_entries: Vec<BrokerThirdPartyEntry>,
     hosts_dir_sig: Option<Vec<(String, FileSignature)>>,
     federated_hosts: BTreeMap<String, Vec<EnrichedEntry>>,
+    search_index_sig: Option<FileSignature>,
+    search_index: Option<LoadedSearchIndex>,
 }
 
 impl BrokerState {
@@ -390,6 +393,8 @@ impl BrokerState {
             third_party_entries: Vec::new(),
             hosts_dir_sig: None,
             federated_hosts: BTreeMap::new(),
+            search_index_sig: None,
+            search_index: None,
         }
     }
 
@@ -630,6 +635,9 @@ impl BrokerState {
                         obj.entry("op".to_string())
                             .or_insert_with(|| json!("search"));
                     }
+                    return Ok((val, false));
+                }
+                if let Some(val) = self.try_cached_dcui_search(&params)? {
                     return Ok((val, false));
                 }
                 let val = self.builtin_lexical_search(&params)?;
@@ -933,6 +941,65 @@ impl BrokerState {
         self.refresh_catalog_and_hosts()?;
         self.refresh_third_party()?;
         Ok(())
+    }
+
+    fn try_cached_dcui_search(&mut self, params: &BrokerSearchParams) -> Result<Option<Value>> {
+        let index_path = broker_index_path(&self.ctx);
+        let sig = file_signature(&index_path);
+        if sig.is_none() {
+            self.search_index_sig = None;
+            self.search_index = None;
+            return Ok(None);
+        }
+        if self.search_index_sig != sig || self.search_index.is_none() {
+            match LoadedSearchIndex::load_from_file(&index_path) {
+                Ok(loaded) => {
+                    self.search_index_sig = sig;
+                    self.search_index = Some(loaded);
+                }
+                Err(_) => {
+                    self.search_index_sig = None;
+                    self.search_index = None;
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(idx) = self.search_index.as_ref() else {
+            return Ok(None);
+        };
+        let mode = match params
+            .mode
+            .as_deref()
+            .unwrap_or("hybrid")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "fulltext" => SearchMode::Fulltext,
+            "vector" => SearchMode::Vector,
+            _ => SearchMode::Hybrid,
+        };
+        let resp = idx.search(&SearchOptions {
+            query: params.query.clone(),
+            mode,
+            kind: params.kind.clone(),
+            domain: params.domain.clone(),
+            host: params.host.clone(),
+            tier: params.tier.clone(),
+            quantization: params.quantization.clone(),
+            category: None,
+            top_k: params.top_k.max(1),
+            embed_url: None,
+            embed_model: None,
+        })?;
+        let mut val = serde_json::to_value(&resp)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), json!(true));
+            obj.insert("op".to_string(), json!("search"));
+            obj.insert("backend".to_string(), json!("dcui_hybrid"));
+            obj.insert("count".to_string(), json!(resp.hits.len()));
+        }
+        Ok(Some(val))
     }
 
     fn refresh_catalog_and_hosts(&mut self) -> Result<()> {

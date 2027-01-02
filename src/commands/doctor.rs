@@ -235,6 +235,14 @@ pub fn run_doctor(ctx: &RuntimeContext) -> Result<DoctorReport> {
         }
     }
 
+    // Check third_party hygiene when third_party.json registry has been initialized
+    if crate::commands::third_party::third_party_json_path(ctx).exists() {
+        if let Ok(tp_findings) = crate::commands::third_party::collect_third_party_doctor_findings(ctx)
+        {
+            report.findings.extend(tp_findings);
+        }
+    }
+
     Ok(report)
 }
 

@@ -1,10 +1,11 @@
 use dcue::commands::repo::{
-    read_index, run_repo_add, run_repo_eval, run_repo_find, run_repo_list, run_repo_migrate_topics,
-    run_repo_prune, run_repo_remove, run_repo_shallowize, run_repo_unlink, CloneDepth, EvalAgent,
-    PruneCategory, RepoAddOptions, RepoConfig, RepoEvalOptions, RepoLayout, RepoListFilter,
-    RepoMigrateOptions, RepoPruneOptions, RepoRemoveOptions, RepoScope, RepoShallowizeOptions,
-    RepoStatus,
+    read_index, run_repo_add, run_repo_eval, run_repo_find, run_repo_list, run_repo_prune,
+    run_repo_remove, run_repo_shallowize, run_repo_unlink, CloneDepth, EvalAgent, PruneCategory,
+    RepoAddOptions, RepoConfig, RepoEvalOptions, RepoLayout, RepoListFilter, RepoPruneOptions,
+    RepoRemoveOptions, RepoScope, RepoShallowizeOptions, RepoStatus,
 };
+#[cfg(unix)]
+use dcue::commands::repo::{run_repo_migrate_topics, RepoMigrateOptions};
 use dcue::schema::IoPolicy;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -436,6 +437,7 @@ fn test_prune_detects_skip_zeroref_orphan_and_stale_eval() {
     assert!(read_index(&cfg.index_path()).unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn test_legacy_7col_index_and_migrate_topics_all_layouts() {
     let ws = TestWorkspace::new("migrate");
