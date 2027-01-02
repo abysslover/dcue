@@ -435,7 +435,11 @@ fn lazy_dir_listing_and_gui_state_expand_on_demand_and_block_restricted_paths() 
         &format!("/api/v0/dcue/ls?path={}", restricted_wave.display()),
     );
     assert!(h_forb.starts_with("HTTP/1.1 403"), "{}", h_forb);
-    let (h_etc, _) = http_request(srv.port, "GET", "/api/v0/dcue/ls?path=/etc");
+    let (h_etc, _) = http_request(
+        srv.port,
+        "GET",
+        &format!("/api/v0/dcue/ls?path={}", outside_path.display()),
+    );
     assert!(h_etc.starts_with("HTTP/1.1 403"), "{}", h_etc);
     srv.stop();
 
