@@ -18,15 +18,20 @@ use tempfile::TempDir;
 
 #[cfg(unix)]
 fn make_symlink(target: &Path, link: &Path) {
-    std::os::unix::fs::symlink(target, link).expect("create unix symlink");
+    dcue::fs_utils::create_path_symlink(target, link).expect("create unix symlink");
 }
 
 #[cfg(windows)]
 fn make_symlink(target: &Path, link: &Path) {
-    if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link).expect("create windows dir symlink");
+    if target.exists() {
+        dcue::fs_utils::create_path_symlink(target, link).expect("create windows dir link");
     } else {
-        std::os::windows::fs::symlink_file(target, link).expect("create windows file symlink");
+        // Unprivileged Windows supports NTFS Directory Junctions (`mklink /J`); to simulate a
+        // broken link cleanly without SeCreateSymbolicLinkPrivilege, create a temporary target,
+        // link it via junction, then remove the target.
+        fs::create_dir_all(target).expect("create temporary target for broken junction");
+        dcue::fs_utils::create_path_symlink(target, link).expect("create windows junction");
+        let _ = fs::remove_dir(target);
     }
 }
 

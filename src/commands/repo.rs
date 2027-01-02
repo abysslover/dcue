@@ -1,4 +1,4 @@
-use crate::fs_utils::{is_safe_strict_child, throttled_command};
+use crate::fs_utils::{create_path_symlink, is_safe_strict_child, throttled_command};
 use crate::registry::{expand_tilde, RuntimeContext};
 use crate::schema::IoPolicy;
 use anyhow::{bail, Context, Result};
@@ -9,20 +9,6 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-#[cfg(unix)]
-fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-}
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;

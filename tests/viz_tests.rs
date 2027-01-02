@@ -403,7 +403,11 @@ fn lazy_dir_listing_and_gui_state_expand_on_demand_and_block_restricted_paths() 
     let err = list_dir_lazy(&fx.ctx, &restricted_wave).unwrap_err();
     assert!(err.to_string().contains("restricted_path"));
 
-    let outside_err = list_dir_lazy(&fx.ctx, std::path::Path::new("/etc")).unwrap_err();
+    #[cfg(unix)]
+    let outside_path = std::path::Path::new("/etc");
+    #[cfg(windows)]
+    let outside_path = std::path::Path::new(r"C:\Windows");
+    let outside_err = list_dir_lazy(&fx.ctx, outside_path).unwrap_err();
     assert!(outside_err.to_string().contains("forbidden_path"));
 
     // 3. HTTP /api/v0/dcue/ls enforces the exact same guard

@@ -266,6 +266,77 @@ pub fn is_safe_strict_child(candidate: &Path, approved_parent: &Path) -> bool {
     resolved.starts_with(&parent_canon) && resolved != parent_canon
 }
 
+/// Normalizes a filesystem path string into a cross-platform comparison key:
+/// strips Windows verbatim `\\?\` prefix, converts `\` to `/`, collapses duplicate slashes,
+/// trims trailing slashes, and lowercases on Windows.
+pub fn normalize_path_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    if s != "/" {
+        let trimmed = s.trim_end_matches('/');
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            s = format!("{}/", trimmed);
+        } else {
+            s = trimmed.to_string();
+        }
+    }
+    #[cfg(windows)]
+    {
+        s = s.to_ascii_lowercase();
+    }
+    s
+}
+
+/// Creates a path symlink cross-platform. On Windows, falls back to an unprivileged
+/// NTFS Directory Junction (`mklink /J`) when `symlink_dir` returns `ERROR_PRIVILEGE_NOT_HELD` (1314).
+#[cfg(unix)]
+pub fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+pub fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    if target.is_dir() {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => Ok(()),
+            Err(err) if err.raw_os_error() == Some(1314) => create_windows_junction(target, link),
+            Err(err) => Err(err),
+        }
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+#[cfg(windows)]
+fn strip_win_verbatim(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+#[cfg(windows)]
+fn create_windows_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    let link_s = strip_win_verbatim(link);
+    let target_s = strip_win_verbatim(target);
+    let status = Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J", &link_s, &target_s])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("mklink /J failed for {} -> {}", link_s, target_s),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

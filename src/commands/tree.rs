@@ -632,11 +632,7 @@ fn push_edge(
 }
 
 fn norm_path(p: &str) -> String {
-    let trimmed = p.trim();
-    if trimmed == "/" {
-        return "/".to_string();
-    }
-    trimmed.trim_end_matches('/').to_string()
+    crate::fs_utils::normalize_path_key(p)
 }
 
 fn collect_restricted_roots(ctx: &RuntimeContext) -> Vec<PathBuf> {

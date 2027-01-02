@@ -1,4 +1,5 @@
 use crate::commands::archive::{format_remote_target, lookup_remote_base};
+use crate::fs_utils::create_path_symlink;
 use crate::registry::{
     find_project, load_domain_registry, save_domain_registry, save_manifest, upsert_project,
     RuntimeContext,
@@ -11,20 +12,6 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-#[cfg(unix)]
-fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct InitOptions {

@@ -1555,7 +1555,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn normalize_path_str(p: &str) -> String {
-    p.trim_end_matches('/').to_string()
+    crate::fs_utils::normalize_path_key(p)
 }
 
 fn compute_counts(entries: &[CatalogEntry]) -> CatalogCounts {
