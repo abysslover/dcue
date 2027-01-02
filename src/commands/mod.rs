@@ -12,6 +12,7 @@ pub mod setup;
 pub mod ssh;
 pub mod status;
 pub mod sync;
+pub mod third_party;
 pub mod tier;
 pub mod tree;
 pub mod web;
