@@ -2,11 +2,11 @@
 
 Planned milestones for `dcue` (Data / Directory / Discipline CUE) as the unified project, dataset, model, repository, and `third_party` knowledge catalog paired with [Lico](https://github.com/abysslover/lico) and [ncue](https://github.com/abysslover/ncue).
 
-## Architecture Role (Lico / ncue / dcue)
+## Architecture Role Boundary (HW = ncue / SW = dcue / Orchestration = Lico)
 
-- **ncue (HW Spec + Load Balancer)**: tracks per-node CPU, RAM, GPU, VRAM, and availability across local and remote hosts to route workloads to optimal hardware.
-- **dcue (Project / Asset / Knowledge Catalog)**: indexes projects, workspaces, datasets, models (including distinct quantization variants), external repositories, and `third_party` concepts with fast keyword and semantic search.
-- **Lico (Agent Orchestrator)**: combines `ncue` (available hardware routing) and `dcue` (project/dataset/model/`third_party` discovery) through low-latency local brokers so agents automatically resolve both *what assets exist where* and *where to run*.
+- **ncue (HW Layer: HW Spec + Load Balancer)**: owns the hardware layer (per-node CPU, RAM, GPU, VRAM, host availability, and optimal resource routing).
+- **dcue (SW Layer: Software Assets, Concepts & Knowledge Catalog)**: owns the software layer end-to-end (projects, workspaces, external repositories, datasets, models and quantization variants, `third_party` concepts/tools, domain components, and hybrid fulltext + vector similarity search).
+- **Lico (Orchestration Layer)**: joins `ncue` (available hardware routing) and `dcue` (software asset and knowledge discovery) through low-latency local brokers so agents automatically resolve both *what software assets exist where* (SW / `dcue`) and *where to run* (HW / `ncue`).
 
 ---
 
