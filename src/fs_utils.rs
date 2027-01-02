@@ -315,7 +315,9 @@ pub fn create_path_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn strip_win_verbatim(p: &Path) -> String {
     let s = p.to_string_lossy();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    s.strip_prefix(r"\\?\")
+        .unwrap_or(&s)
+        .replace('/', "\\")
 }
 
 #[cfg(windows)]
