@@ -46,18 +46,22 @@ Gradually consolidate scattered `third_party/` repositories, tools, vendor copie
 
 ---
 
-## Milestone 3: Low-Latency Broker (`catalog.sock`) for Lico + ncue Integration
+## Milestone 3: Fast Access Contract & Agent Onboarding (Lico + ncue Integration)
 
-Provide sub-millisecond in-memory query access for Lico host tools (e.g., `mcp__lico__catalog`) without per-call process spawning or blocking SSH scans.
+Expose fast, memory-efficient query access for Lico host tools (e.g., `mcp__lico__catalog`) and keep agent-facing docs, MCP metadata, and skills synchronized on every milestone release.
 
-### Contract Direction
-- **Transport**: local Unix domain socket (`$XDG_RUNTIME_DIR/dcue/catalog.sock`, Windows named pipe equivalent) speaking single-line NDJSON request/response, mirroring `ncue`'s `cache.sock` broker pattern.
-- **Operations**:
-  - `status`: catalog generation timestamp, indexed document/vector counts, federated host freshness.
-  - `list` / `find`: exact and prefix/tag filtered lookup across `kind`, `domain`, `category`, `host`, `tier`, `quantization`.
-  - `search`: hybrid fulltext + vector similarity query returning ranked entries and snippets.
-  - `models` / `datasets` / `third_party`: specialized projections including host location, tier (`hot`/`warm`/`remote`), size, quantization, and access hints.
-- **Cross-Tool Host Alignment**:
-  - Normalize `host` identifiers to match `ncue` node IDs / SSH aliases so Lico can directly join `dcue` asset locality with `ncue` hardware availability and load-balancer routing.
-- **Multi-Host Background Federation**:
-  - Refresh local and reachable remote host catalogs asynchronously in the background while serving instant in-memory reads on the socket.
+### Storage & Latency Balance (No Heavyweight Resident DB Required)
+- Prioritize low steady-state RSS alongside fast query latency rather than forcing the entire corpus into a heavyweight always-resident memory DB:
+  - **Compact disk-backed / `mmap`-friendly index**: store fulltext postings and quantized (`f16` / `int8`) vector shards in read-only memory-mapped binary files so cold/warm queries finish in milliseconds with minimal RSS overhead.
+  - **Index-path discovery (`dcue index path`) + direct query**: expose canonical index paths and metadata so Lico and agents can either call fast `dcue search --json` / `dcue find --json` (`<10ms`) or attach to an optional lightweight Unix socket broker (`$XDG_RUNTIME_DIR/dcue/catalog.sock`, Windows named pipe equivalent) when sub-ms repeated polling is needed.
+
+### Query Contract Operations
+- `status`: catalog and index generation timestamp, canonical index file path(s), indexed document/vector counts, federated host freshness.
+- `list` / `find`: exact and prefix/tag filtered lookup across `kind`, `domain`, `category`, `host`, `tier`, `quantization`.
+- `search`: hybrid fulltext + vector similarity query returning ranked entries, scores, matched snippets, and canonical paths.
+- `models` / `datasets` / `third_party`: specialized projections including host location, tier (`hot`/`warm`/`remote`), size, quantization, and access hints.
+
+### Cross-Tool Alignment & Coordinated Agent Onboarding
+- **Host Key Alignment**: normalize `host` identifiers to match `ncue` node IDs / SSH aliases so Lico can directly join `dcue` SW asset locality with `ncue` HW availability and load-balancer routing.
+- **Multi-Host Background Federation**: refresh local and reachable remote host catalogs asynchronously while serving instant reads from the local index.
+- **Synchronized MCP, Docs & Skills**: on each milestone release, co-update `dcue` CLI/docs/skills together with Lico's `mcp__lico__catalog`, system instructions, and built-in skills so every agent discovers the split automatically (HW = `ncue`, SW / projects / datasets / models / `third_party` / hybrid search = `dcue`).
