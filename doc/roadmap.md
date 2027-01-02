@@ -1,0 +1,63 @@
+# dcue Roadmap
+
+Planned milestones for `dcue` (Data / Directory / Discipline CUE) as the unified project, dataset, model, repository, and `third_party` knowledge catalog paired with [Lico](https://github.com/abysslover/lico) and [ncue](https://github.com/abysslover/ncue).
+
+## Architecture Role (Lico / ncue / dcue)
+
+- **ncue (HW Spec + Load Balancer)**: tracks per-node CPU, RAM, GPU, VRAM, and availability across local and remote hosts to route workloads to optimal hardware.
+- **dcue (Project / Asset / Knowledge Catalog)**: indexes projects, workspaces, datasets, models (including distinct quantization variants), external repositories, and `third_party` concepts with fast keyword and semantic search.
+- **Lico (Agent Orchestrator)**: combines `ncue` (available hardware routing) and `dcue` (project/dataset/model/`third_party` discovery) through low-latency local brokers so agents automatically resolve both *what assets exist where* and *where to run*.
+
+---
+
+## Milestone 1: Hybrid Fulltext + Vector DB Similarity Search
+
+Expand `dcue`'s existing `<10ms` local catalog into a pure-Rust embedded hybrid search engine covering the entire workspace ecosystem.
+
+### Scope
+- **Unified Corpus Indexing (`dcue index build` / incremental watch)**:
+  - Project status and documentation (`README.md`, `doc/`, specs, manifests, package metadata).
+  - Datasets and models (kind, category, quantization format such as `BF16` / `FP8` / `NVFP4` / `GGUF` / `AWQ` / `INT8`, size, tier, and host location).
+  - External reference repositories (`dcue repo`), domain components (`dcue comp`), and `third_party` concepts.
+- **Pure-Rust Embedded Fulltext + Vector Engine**:
+  - **Fulltext**: BM25 / inverted index with path, symbol, tag, and summary field weighting.
+  - **Vector Similarity**: embedded dense vector store (cosine similarity / ANN index in pure Rust, zero external database daemon required, single-binary distribution).
+  - **Pluggable Embeddings**: supports local OpenAI-compatible embedding endpoints and lightweight offline lexical/hash-projected fallback so `dcue` remains usable without network or GPU dependencies.
+  - **Hybrid Ranking**: Reciprocal Rank Fusion (RRF) over BM25 + vector cosine scores, returning structured JSON with relevance scores, matched snippets, canonical paths, tier, and host.
+- **CLI & UI Surface**:
+  - `dcue search <query> [--mode hybrid|fulltext|vector] [--kind ...] [--domain ...] [--host ...] [--top-k N] [--json]`
+  - Interactive semantic/hybrid search integration inside native GUI, `--embed` tab, and `--web`.
+
+---
+
+## Milestone 2: Phased `third_party` Concept Integration
+
+Gradually consolidate scattered `third_party/` repositories, tools, vendor copies, and design concepts across projects into `dcue`'s managed catalog and lifecycle hygiene.
+
+### Phases
+1. **Discovery & Audit (`dcue third-party scan`)**:
+   - Scan configured project trees for `third_party/` directories and classify each entry (external git repo, vendored source snapshot, prebuilt binary/tool, study/concept notes, model/dataset artifact).
+   - Detect cross-project duplication and unlinked references.
+2. **First-Class Concept & Asset Registry**:
+   - Extend `dcue` catalog metadata with `origin_url`, `lifecycle_status` (`eval` / `study` / `adopted` / `archived`), `used_by` project backlinks, and concise concept summaries.
+   - Feed `third_party` concepts, notes, and upstream READMEs directly into Milestone 1's Fulltext + Vector index so agents can discover previously evaluated libraries and techniques before re-researching.
+3. **Deduplicated Storage & Doctor Enforcement**:
+   - Promote repeated `third_party` codebases into centralized `dcue repo` references (or `dcue comp` domain components when internalized) with `dcue doctor` checks guarding against untracked bloat and stale clones.
+
+---
+
+## Milestone 3: Low-Latency Broker (`catalog.sock`) for Lico + ncue Integration
+
+Provide sub-millisecond in-memory query access for Lico host tools (e.g., `mcp__lico__catalog`) without per-call process spawning or blocking SSH scans.
+
+### Contract Direction
+- **Transport**: local Unix domain socket (`$XDG_RUNTIME_DIR/dcue/catalog.sock`, Windows named pipe equivalent) speaking single-line NDJSON request/response, mirroring `ncue`'s `cache.sock` broker pattern.
+- **Operations**:
+  - `status`: catalog generation timestamp, indexed document/vector counts, federated host freshness.
+  - `list` / `find`: exact and prefix/tag filtered lookup across `kind`, `domain`, `category`, `host`, `tier`, `quantization`.
+  - `search`: hybrid fulltext + vector similarity query returning ranked entries and snippets.
+  - `models` / `datasets` / `third_party`: specialized projections including host location, tier (`hot`/`warm`/`remote`), size, quantization, and access hints.
+- **Cross-Tool Host Alignment**:
+  - Normalize `host` identifiers to match `ncue` node IDs / SSH aliases so Lico can directly join `dcue` asset locality with `ncue` hardware availability and load-balancer routing.
+- **Multi-Host Background Federation**:
+  - Refresh local and reachable remote host catalogs asynchronously in the background while serving instant in-memory reads on the socket.
