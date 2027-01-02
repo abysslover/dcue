@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod audit;
+pub mod broker;
 pub mod catalog;
 pub mod comp;
 pub mod doctor;
