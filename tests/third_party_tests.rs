@@ -3,7 +3,8 @@ use dcue::commands::third_party::{
     collect_third_party_doctor_findings, load_third_party_registry,
     print_third_party_audit_report, print_third_party_list_result,
     print_third_party_promote_report, print_third_party_scan_report, run_third_party_audit,
-    run_third_party_list, run_third_party_promote, run_third_party_scan, third_party_json_path,
+    run_third_party_audit_cached, run_third_party_list, run_third_party_promote,
+    run_third_party_scan, third_party_json_path,
     ThirdPartyAuditSeverity, ThirdPartyKind, ThirdPartyLifecycle, ThirdPartyListFilter,
     ThirdPartyPromoteOptions, ThirdPartyScanOptions, THIRD_PARTY_SCHEMA_VERSION,
 };
@@ -767,4 +768,41 @@ fn test_json_contract_symlink_loop_safety_and_git_worktree_file() {
         print_third_party_audit_report(&audit_res, json_mode).unwrap();
         print_third_party_promote_report(&promote_res, json_mode).unwrap();
     }
+}
+
+#[test]
+fn test_doctor_findings_uses_cached_third_party_json() {
+    let env = ThirdPartyTestEnv::new();
+
+    // Persist third_party.json snapshot (1 broken symlink error initially)
+    let scan = run_third_party_scan(&env.ctx, &ThirdPartyScanOptions { apply: true }).unwrap();
+    assert_eq!(scan.registry.counts.symlinked, 3);
+
+    // Add a new broken symlink after third_party.json was written
+    let late_missing = env.warm.join("repos/tools/missing__late-ghost");
+    let late_link = env.proj_alpha.join("src/third_party/codes/late-ghost");
+    make_symlink(&late_missing, &late_link);
+
+    // Fast cached audit / doctor helper reads third_party.json without re-walking disk
+    let cached_audit = run_third_party_audit_cached(&env.ctx).unwrap();
+    assert_eq!(
+        cached_audit.error_count, 1,
+        "cached audit must reuse third_party.json without re-scanning new disk entries"
+    );
+    let doc_findings = collect_third_party_doctor_findings(&env.ctx).unwrap();
+    assert_eq!(
+        doc_findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .count(),
+        1,
+        "doctor findings must mirror cached third_party.json"
+    );
+
+    // Explicit live audit still walks disk and catches the newly added broken symlink
+    let live_audit = run_third_party_audit(&env.ctx).unwrap();
+    assert_eq!(
+        live_audit.error_count, 2,
+        "explicit live audit must detect the newly added broken symlink"
+    );
 }

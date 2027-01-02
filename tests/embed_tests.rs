@@ -387,3 +387,166 @@ fn gui_state_starts_with_all_domains_and_categories_collapsed() {
         );
     }
 }
+
+#[test]
+fn gui_state_new_fast_defers_cold_catalog_and_doctor_until_async_load() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_test_ctx(&tmp);
+    assert!(!ctx.registry_dir.join("catalog.json").exists());
+
+    let mut st = GuiState::new_fast(ctx).unwrap();
+    assert_eq!(st.snap.catalog_source, "loading");
+    assert!(st.snap.tiers.is_empty());
+    assert!(st.ssh_entries.is_empty());
+    assert_eq!(
+        st.status_toast.as_deref(),
+        Some("Loading workspace status...")
+    );
+    assert!(!st.background_loading());
+
+    st.start_local_load_async();
+    assert!(st.local_loading);
+    assert!(st.background_loading());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut updated = false;
+    while std::time::Instant::now() < deadline && st.local_loading {
+        if st.poll_local_load() {
+            updated = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(updated, "async local load should complete and signal redraw");
+    assert!(!st.local_loading);
+    assert_ne!(st.snap.catalog_source, "loading");
+    assert!(st.status_toast.is_none());
+}
+
+#[test]
+fn gui_state_new_fast_loads_cached_catalog_without_doctor_or_df() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_test_ctx(&tmp);
+    let proj_dir = tmp.path().join("code_repo");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let catalog = dcue::commands::catalog::CatalogDocument {
+        schema_version: 1,
+        generated_at: "2027-01-01T00:00:00Z".to_string(),
+        warm_root: tmp.path().join("warm").to_string_lossy().to_string(),
+        hot_root: tmp.path().join("hot").to_string_lossy().to_string(),
+        registry_dir: ctx.registry_dir.to_string_lossy().to_string(),
+        counts: dcue::commands::catalog::CatalogCounts {
+            total: 1,
+            code: 1,
+            ..Default::default()
+        },
+        storage_slots: Vec::new(),
+        entries: vec![dcue::commands::catalog::CatalogEntry {
+            id: "code:alpha/apps/demo-a".to_string(),
+            kind: dcue::commands::catalog::CatalogKind::Code,
+            domain: "alpha".to_string(),
+            category: "apps".to_string(),
+            name: "demo-a".to_string(),
+            primary_path: proj_dir.to_string_lossy().to_string(),
+            hot_path: None,
+            warm_path: None,
+            code_path: None,
+            is_git: false,
+            summary: "Demo A".to_string(),
+            tags: Vec::new(),
+        }],
+    };
+    fs::write(
+        ctx.registry_dir.join("catalog.json"),
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
+
+    let st = GuiState::new_fast(ctx).unwrap();
+    assert_eq!(st.snap.catalog_source, "catalog.json (loading)");
+    assert!(st.snap.tiers.is_empty(), "new_fast must skip df status scan");
+    assert!(st.ssh_entries.is_empty(), "new_fast must defer SSH discovery");
+    assert_eq!(st.rows.len(), 1);
+    assert!(matches!(st.rows[0], FlatRow::Domain { expanded: false, .. }));
+}
+
+#[test]
+fn embed_warm_unpark_emits_frame_without_resize_or_state_change() {
+    let tmp = TempDir::new().unwrap();
+    let reg = tmp.path().join("registry");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let _ctx = make_test_ctx(&tmp);
+
+    let bin = env!("CARGO_BIN_EXE_dcue");
+    let mut child = Command::new(bin)
+        .args([
+            "--registry",
+            &reg.to_string_lossy(),
+            "--hot-root",
+            &hot.to_string_lossy(),
+            "--warm-root",
+            &warm.to_string_lossy(),
+            "--embed",
+            "--width",
+            "400",
+            "--height",
+            "260",
+        ])
+        .env("DISPLAY", "")
+        .env("DCUE_SKIP_AUTO_SSH_PROBE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dcue --embed");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        while let Ok(pkt) = read_packet(&mut stdout) {
+            if tx.send(pkt).is_err() {
+                break;
+            }
+        }
+    });
+
+    let p_ready = rx.recv_timeout(Duration::from_secs(5)).expect("ready");
+    assert_eq!(p_ready.kind, KIND_JSON_EVENT);
+    let _p_frame1 = rx.recv_timeout(Duration::from_secs(5)).expect("frame 1");
+
+    // Drain any async local-load completion frame so the child is fully idle
+    while rx.recv_timeout(Duration::from_millis(250)).is_ok() {}
+
+    // 1. Park via focus=false: must emit no frame
+    writeln!(stdin, r#"{{"op":"focus","focused":false}}"#).unwrap();
+    stdin.flush().unwrap();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "focus=false must not emit a frame"
+    );
+
+    // 2. Unpark via focus=true with NO resize/theme/state change: must emit a fresh frame
+    writeln!(stdin, r#"{{"op":"focus","focused":true}}"#).unwrap();
+    stdin.flush().unwrap();
+    let p_unpark = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("warm unpark focus=true must emit a fresh frame");
+    let (w, h, _) = decode_frame_packet(&p_unpark);
+    assert_eq!((w, h), (400, 260));
+
+    // 3. Redundant focus=true while already focused: must not emit an extra frame
+    writeln!(stdin, r#"{{"op":"focus","focused":true}}"#).unwrap();
+    stdin.flush().unwrap();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "redundant focus=true while already focused must not repaint"
+    );
+
+    writeln!(stdin, r#"{{"op":"close"}}"#).unwrap();
+    stdin.flush().unwrap();
+    let status = child.wait().expect("wait child");
+    assert!(status.success(), "dcue --embed should exit 0 on op=close");
+    let _ = reader_handle.join();
+}

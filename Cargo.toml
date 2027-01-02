@@ -1,6 +1,6 @@
 [package]
 name = "dcue"
-version = "0.0.13"
+version = "0.0.14"
 edition = "2021"
 license = "MIT"
 description = "Data + Directory + Discipline CUE: pure-Rust CLI for opinionated workspace rails, local catalog, repo hygiene, and component verification"

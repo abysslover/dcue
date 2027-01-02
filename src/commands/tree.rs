@@ -1,6 +1,6 @@
 use crate::commands::catalog::{
-    build_catalog_document, load_or_build_catalog, CatalogCounts, CatalogDocument, CatalogEntry,
-    CatalogKind,
+    build_catalog_document, catalog_json_path, load_or_build_catalog, CatalogCounts,
+    CatalogDocument, CatalogEntry, CatalogKind,
 };
 use crate::commands::doctor::{run_doctor, DoctorReport, Severity};
 use crate::commands::status::{run_status, StatusTierFilter};
@@ -161,6 +161,51 @@ struct RegistryMeta {
     sensitivity: Option<String>,
 }
 
+/// Lightweight cached-only `TreeSnapshot` loader for immediate first-frame paint (`--embed`).
+/// Reads `catalog.json` directly if present; never runs `build_catalog_document`, `run_status`
+/// (`df`), `run_doctor`, or `repos/INDEX.tsv` scans.
+pub fn run_tree_cached_only(ctx: &RuntimeContext) -> Result<TreeSnapshot> {
+    let json_path = catalog_json_path(ctx);
+    let empty_doctor = TreeDoctorSummary {
+        checked_roots: 0,
+        checked_projects: 0,
+        errors: 0,
+        warnings: 0,
+        ok: true,
+        findings: Vec::new(),
+    };
+    if json_path.exists() {
+        if let Ok(raw) = fs::read_to_string(&json_path) {
+            if let Ok(catalog_doc) = serde_json::from_str::<CatalogDocument>(&raw) {
+                return assemble_tree_snapshot(
+                    ctx,
+                    &TreeOptions::default(),
+                    catalog_doc,
+                    "catalog.json (loading)".to_string(),
+                    Vec::new(),
+                    empty_doctor,
+                    Vec::new(),
+                );
+            }
+        }
+    }
+    Ok(TreeSnapshot {
+        schema_version: TREE_SCHEMA_VERSION,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        generated_at: Utc::now().to_rfc3339(),
+        catalog_source: "loading".to_string(),
+        warm_root: ctx.warm_root.display().to_string(),
+        hot_root: ctx.hot_root.display().to_string(),
+        registry_dir: ctx.registry_dir.display().to_string(),
+        tiers: Vec::new(),
+        doctor: empty_doctor,
+        counts: CatalogCounts::default(),
+        filtered_total: 0,
+        domains: Vec::new(),
+        relations: Vec::new(),
+    })
+}
+
 pub fn run_tree(ctx: &RuntimeContext, opts: &TreeOptions) -> Result<TreeSnapshot> {
     let (catalog_doc, loaded_from_cache): (CatalogDocument, bool) = if opts.refresh {
         (build_catalog_document(ctx)?, false)
@@ -224,6 +269,35 @@ pub fn run_tree(ctx: &RuntimeContext, opts: &TreeOptions) -> Result<TreeSnapshot
         .collect();
 
     let doctor = build_doctor_summary(&doctor_report);
+
+    // Read repos/INDEX.tsv metadata (never reads inner restricted dirs) to wire repo <-> project edges
+    let repo_ref_links = load_repo_ref_links(&ctx.warm_root);
+    let catalog_source = if loaded_from_cache {
+        "catalog.json".to_string()
+    } else {
+        "live-scan".to_string()
+    };
+
+    assemble_tree_snapshot(
+        ctx,
+        opts,
+        catalog_doc,
+        catalog_source,
+        tiers,
+        doctor,
+        repo_ref_links,
+    )
+}
+
+fn assemble_tree_snapshot(
+    ctx: &RuntimeContext,
+    opts: &TreeOptions,
+    catalog_doc: CatalogDocument,
+    catalog_source: String,
+    tiers: Vec<TreeTierStatus>,
+    doctor: TreeDoctorSummary,
+    repo_ref_links: Vec<(String, Vec<String>)>,
+) -> Result<TreeSnapshot> {
 
     // Load domain project metadata (<domain>.toml) for status/tier/sensitivity enrichment
     let mut project_meta_by_id: HashMap<String, RegistryMeta> = HashMap::new();
@@ -296,9 +370,6 @@ pub fn run_tree(ctx: &RuntimeContext, opts: &TreeOptions) -> Result<TreeSnapshot
                 .push(e.id.clone());
         }
     }
-
-    // Read repos/INDEX.tsv metadata (never reads inner restricted dirs) to wire repo <-> project edges
-    let repo_ref_links = load_repo_ref_links(&ctx.warm_root);
 
     let restricted_set: HashSet<String> = ctx
         .policy
@@ -469,11 +540,7 @@ pub fn run_tree(ctx: &RuntimeContext, opts: &TreeOptions) -> Result<TreeSnapshot
         schema_version: TREE_SCHEMA_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
         generated_at: Utc::now().to_rfc3339(),
-        catalog_source: if loaded_from_cache {
-            "catalog.json".to_string()
-        } else {
-            "live-scan".to_string()
-        },
+        catalog_source,
         warm_root: ctx.warm_root.display().to_string(),
         hot_root: ctx.hot_root.display().to_string(),
         registry_dir: ctx.registry_dir.display().to_string(),

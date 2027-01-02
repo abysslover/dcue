@@ -4,8 +4,8 @@ use crate::commands::ssh::{
     SshHostEntry, SshHostProbe, SshPool,
 };
 use crate::commands::tree::{
-    list_dir_lazy, run_tree, LazyChildEntry, TreeDoctorSummary, TreeItemNode, TreeOptions,
-    TreeSnapshot,
+    list_dir_lazy, run_tree, run_tree_cached_only, LazyChildEntry, TreeDoctorSummary, TreeItemNode,
+    TreeOptions, TreeSnapshot,
 };
 use crate::commands::worker::{dispatch_dcue_worker, WorkerStartOptions};
 use crate::registry::RuntimeContext;
@@ -292,6 +292,7 @@ pub enum Selection {
 }
 
 pub enum SshScanEvent {
+    Discovered(Vec<SshHostEntry>),
     Probed(Box<SshHostProbe>),
     Done { manual: bool },
 }
@@ -307,6 +308,8 @@ pub struct GuiState {
     pub ssh_pool: Arc<SshPool>,
     pub ssh_scanning: bool,
     ssh_scan_rx: Option<mpsc::Receiver<SshScanEvent>>,
+    pub local_loading: bool,
+    local_load_rx: Option<mpsc::Receiver<std::result::Result<TreeSnapshot, String>>>,
     pub local_mounts: Vec<RawMountInfo>,
     pub item_by_id: HashMap<String, TreeItemNode>,
     pub kind_filter: Option<CatalogKind>,
@@ -376,6 +379,8 @@ impl GuiState {
             ssh_pool: Arc::new(SshPool::new()),
             ssh_scanning: false,
             ssh_scan_rx: None,
+            local_loading: false,
+            local_load_rx: None,
             local_mounts,
             item_by_id: HashMap::new(),
             kind_filter: None,
@@ -397,6 +402,111 @@ impl GuiState {
         st.index_snapshot();
         st.rebuild_rows();
         Ok(st)
+    }
+
+    /// Lightweight constructor for immediate first-frame paint (`--embed`).
+    /// Reads cached `catalog.json` only and skips `run_doctor`, `run_status` (`df`),
+    /// cold catalog builds, `probe_local_mounts`, and SSH host discovery on the UI thread.
+    pub fn new_fast(ctx: RuntimeContext) -> Result<Self> {
+        let snap = run_tree_cached_only(&ctx)?;
+        let loading_toast = if snap.catalog_source == "loading" {
+            Some("Loading workspace status...".to_string())
+        } else {
+            None
+        };
+        let mut st = Self {
+            ctx,
+            local_snap: snap.clone(),
+            snap,
+            active_host: "local".to_string(),
+            ssh_entries: Vec::new(),
+            ssh_probes: HashMap::new(),
+            ssh_pool: Arc::new(SshPool::new()),
+            ssh_scanning: false,
+            ssh_scan_rx: None,
+            local_loading: false,
+            local_load_rx: None,
+            local_mounts: Vec::new(),
+            item_by_id: HashMap::new(),
+            kind_filter: None,
+            domain_filter: None,
+            search_query: String::new(),
+            search_focused: false,
+            expanded_domains: HashSet::new(),
+            expanded_cats: HashSet::new(),
+            expanded_paths: HashSet::new(),
+            lazy_cache: HashMap::new(),
+            rows: Vec::new(),
+            selected_row: 0,
+            selection: Selection::None,
+            scroll_row: 0,
+            status_toast: loading_toast,
+            theme: ui::ThemePalette::dark(),
+        };
+        st.index_snapshot();
+        st.rebuild_rows();
+        Ok(st)
+    }
+
+    pub fn background_loading(&self) -> bool {
+        self.ssh_scanning || self.local_loading
+    }
+
+    /// Loads the full local `TreeSnapshot` (`status` + `doctor` + cold `catalog.json` build)
+    /// on a background thread so Frame 1 never blocks on disk I/O or subprocesses.
+    pub fn start_local_load_async(&mut self) {
+        if self.local_loading {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.local_load_rx = Some(rx);
+        self.local_loading = true;
+        let _ = thread::Builder::new()
+            .name("dcue-local-load".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let res = run_tree(&ctx, &TreeOptions::default()).map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+    }
+
+    /// Polls the background local snapshot load without blocking; returns `true` if UI changed.
+    pub fn poll_local_load(&mut self) -> bool {
+        let Some(ref rx) = self.local_load_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(fresh)) => {
+                self.local_loading = false;
+                self.local_load_rx = None;
+                self.local_snap = fresh.clone();
+                if self.local_snap.tiers.is_empty() && self.local_mounts.is_empty() {
+                    self.local_mounts = probe_local_mounts();
+                }
+                if self.active_host == "local" {
+                    self.snap = fresh;
+                    self.index_snapshot();
+                    self.rebuild_rows();
+                }
+                if self.status_toast.as_deref() == Some("Loading workspace status...") {
+                    self.status_toast = None;
+                }
+                true
+            }
+            Ok(Err(e)) => {
+                self.local_loading = false;
+                self.local_load_rx = None;
+                self.status_toast = Some(format!("Load error: {}", e));
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.local_loading = false;
+                self.local_load_rx = None;
+                false
+            }
+        }
     }
 
     fn index_snapshot(&mut self) {
@@ -443,13 +553,13 @@ impl GuiState {
         if manual {
             self.ssh_entries = discover_ssh_hosts(Some(&self.ctx));
         }
-        if self.ssh_entries.is_empty() {
-            if manual {
-                self.status_toast = Some("No SSH hosts found in ~/.ssh/config".to_string());
-            }
+        let need_bg_discover = !manual && self.ssh_entries.is_empty();
+        if self.ssh_entries.is_empty() && manual {
+            self.status_toast = Some("No SSH hosts found in ~/.ssh/config".to_string());
             return;
         }
         let entries = self.ssh_entries.clone();
+        let bg_ctx = need_bg_discover.then(|| self.ctx.clone());
         let pool = Arc::clone(&self.ssh_pool);
         let (tx, rx) = mpsc::channel::<SshScanEvent>();
         self.ssh_scan_rx = Some(rx);
@@ -464,9 +574,20 @@ impl GuiState {
             .name("dcue-ssh-scan".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                pool.probe_hosts_staged(&entries, |probe| {
-                    let _ = tx.send(SshScanEvent::Probed(Box::new(probe.clone())));
-                });
+                let target_entries = if need_bg_discover {
+                    let discovered = discover_ssh_hosts(bg_ctx.as_ref());
+                    if !discovered.is_empty() {
+                        let _ = tx.send(SshScanEvent::Discovered(discovered.clone()));
+                    }
+                    discovered
+                } else {
+                    entries
+                };
+                if !target_entries.is_empty() {
+                    pool.probe_hosts_staged(&target_entries, |probe| {
+                        let _ = tx.send(SshScanEvent::Probed(Box::new(probe.clone())));
+                    });
+                }
                 let _ = tx.send(SshScanEvent::Done { manual });
             });
     }
@@ -484,6 +605,14 @@ impl GuiState {
         }
         for ev in events {
             match ev {
+                SshScanEvent::Discovered(entries) => {
+                    for e in &entries {
+                        self.ssh_probes
+                            .entry(e.alias.clone())
+                            .or_insert_with(|| SshHostProbe::unprobed(e));
+                    }
+                    self.ssh_entries = entries;
+                }
                 SshScanEvent::Probed(probe) => {
                     let probe = *probe;
                     let reachable = probe.is_reachable();

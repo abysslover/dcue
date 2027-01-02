@@ -13,7 +13,7 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const LCEM_MAGIC: [u8; 4] = *b"LCEM";
 pub const LCEM_VERSION: u8 = 1;
@@ -1181,7 +1181,10 @@ fn handle_host_msg<W: Write>(
             let became_focused = next && !vp.focused;
             vp.focused = next;
             if became_focused {
+                let _ = st.poll_local_load();
                 let _ = st.poll_ssh_scan();
+                // Always emit a fresh frame on unfocused -> focused transition so Lico's
+                // warm-standby unpark() (which clears its cached frame on park) receives a frame.
                 Ok((false, true))
             } else {
                 Ok((false, false))
@@ -1207,7 +1210,7 @@ pub fn run_embed_gui(ctx: RuntimeContext, opts: EmbedOptions) -> Result<()> {
         }),
     )?;
 
-    let mut st = GuiState::new(ctx)?;
+    let mut st = GuiState::new_fast(ctx)?;
     st.theme = ThemePalette::from_mode_and_hints(&opts.theme, None, None, None);
 
     let (phys_w, phys_h) = clamp_dims(opts.width, opts.height);
@@ -1222,22 +1225,26 @@ pub fn run_embed_gui(ctx: RuntimeContext, opts: EmbedOptions) -> Result<()> {
     let mut pixels: Vec<u32> = Vec::with_capacity((vp.phys_w as usize) * (vp.phys_h as usize));
     let mut rle_scratch: Vec<u8> = Vec::with_capacity(128 * 1024);
 
-    // 2. Render & transmit initial collapsed-tree frame immediately
+    // 2. Render & transmit initial cached-only frame immediately (never blocks on doctor/df/catalog build)
     let mut hits = renderer.render(&st, vp.phys_w, vp.phys_h, vp.scale, &mut pixels);
     if write_frame_auto(&mut out, vp.phys_w, vp.phys_h, &pixels, &mut rle_scratch).is_err() {
         return Ok(());
     }
 
-    // 3. Kick off non-blocking SSH discovery in background (never blocks initial paint)
+    // 3. Kick off non-blocking local status/doctor/catalog load and SSH discovery in background
+    st.start_local_load_async();
     st.start_ssh_scan_async(false);
 
     let rx = spawn_stdin_reader();
     let mut dirty = false;
+    let mut ssh_dirty_pending = false;
+    let mut last_paint = Instant::now();
+    const SSH_COALESCE_INTERVAL: Duration = Duration::from_millis(350);
 
     loop {
-        // When unfocused (parked) OR when no background SSH scan is active, block purely on stdin
+        // When unfocused (parked) OR when no background work is active, block purely on stdin
         // so idle CPU and wakeups are strictly 0.
-        let first_ev = if vp.focused && st.ssh_scanning {
+        let first_ev = if vp.focused && (st.background_loading() || ssh_dirty_pending) {
             match rx.recv_timeout(Duration::from_millis(80)) {
                 Ok(ev) => Some(ev),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -1300,8 +1307,20 @@ pub fn run_embed_gui(ctx: RuntimeContext, opts: EmbedOptions) -> Result<()> {
             break;
         }
 
-        if vp.focused && st.poll_ssh_scan() {
-            dirty = true;
+        if vp.focused {
+            if st.poll_local_load() {
+                dirty = true;
+            }
+            if st.poll_ssh_scan() {
+                if !st.ssh_scanning {
+                    dirty = true;
+                } else {
+                    ssh_dirty_pending = true;
+                }
+            }
+            if ssh_dirty_pending && last_paint.elapsed() >= SSH_COALESCE_INTERVAL {
+                dirty = true;
+            }
         }
 
         if dirty && vp.focused {
@@ -1311,6 +1330,8 @@ pub fn run_embed_gui(ctx: RuntimeContext, opts: EmbedOptions) -> Result<()> {
                 break;
             }
             dirty = false;
+            ssh_dirty_pending = false;
+            last_paint = Instant::now();
         }
     }
 

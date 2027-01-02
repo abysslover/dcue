@@ -441,8 +441,18 @@ pub fn run_third_party_audit(ctx: &RuntimeContext) -> Result<ThirdPartyAuditRepo
     Ok(build_audit_report(&doc))
 }
 
+/// Returns third_party audit findings from cached `third_party.json` when available,
+/// avoiding a full filesystem walk during fast checks (`dcue doctor`, `dcue tree`).
+/// Falls back to a live scan when `third_party.json` has not been created yet.
+pub fn run_third_party_audit_cached(ctx: &RuntimeContext) -> Result<ThirdPartyAuditReport> {
+    if let Some(doc) = load_third_party_registry(ctx)? {
+        return Ok(build_audit_report(&doc));
+    }
+    run_third_party_audit(ctx)
+}
+
 pub fn collect_third_party_doctor_findings(ctx: &RuntimeContext) -> Result<Vec<Finding>> {
-    let report = run_third_party_audit(ctx)?;
+    let report = run_third_party_audit_cached(ctx)?;
     let findings = report
         .findings
         .into_iter()
@@ -832,6 +842,24 @@ impl RestrictedChecker {
             let canon_key = normalize_path_key(&canon);
             if self.matches_key(&canon_key) {
                 return true;
+            }
+        }
+        false
+    }
+
+    /// Fast restricted check for `WalkDir` (`follow_links(false)`): compares `raw_key` in memory
+    /// and only invokes `canonicalize()` when the directory entry itself is a symlink.
+    fn is_restricted_entry(&self, path: &Path, is_symlink: bool) -> bool {
+        let raw_key = normalize_path_key(path);
+        if self.matches_key(&raw_key) {
+            return true;
+        }
+        if is_symlink {
+            if let Ok(canon) = path.canonicalize() {
+                let canon_key = normalize_path_key(&canon);
+                if self.matches_key(&canon_key) {
+                    return true;
+                }
             }
         }
         false
@@ -1287,7 +1315,7 @@ fn discover_third_party_containers(
                 || SKIP_DIR_NAMES
                     .iter()
                     .any(|skip| name.eq_ignore_ascii_case(skip))
-                || restricted.is_restricted(path)
+                || restricted.is_restricted_entry(path, entry.path_is_symlink())
             {
                 iter.skip_current_dir();
                 continue;
