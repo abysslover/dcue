@@ -65,3 +65,15 @@ Expose fast, memory-efficient query access for Lico host tools (e.g., `mcp__lico
 - **Host Key Alignment**: normalize `host` identifiers to match `ncue` node IDs / SSH aliases so Lico can directly join `dcue` SW asset locality with `ncue` HW availability and load-balancer routing.
 - **Multi-Host Background Federation**: refresh local and reachable remote host catalogs asynchronously while serving instant reads from the local index.
 - **Synchronized MCP, Docs & Skills**: on each milestone release, co-update `dcue` CLI/docs/skills together with Lico's `mcp__lico__catalog`, system instructions, and built-in skills so every agent discovers the split automatically (HW = `ncue`, SW / projects / datasets / models / `third_party` / hybrid search = `dcue`).
+
+---
+
+## Platform Rollout Order (Linux First -> Windows Parity)
+
+Every milestone follows a two-stage platform delivery sequence synchronized with Lico:
+
+1. **Stage 1 (Linux Reference Implementation & Verification)**: implement, benchmark, and confirm live end-to-end behavior on Linux (CLI, `--embed`, `--web`, index/search, and Lico broker).
+2. **Stage 2 (Windows Parity)**: once Linux behavior is confirmed, deliver full Windows (`x86_64-pc-windows-msvc`) parity across all milestone layers:
+   - Windows path normalization (drive letters, UNC / backslashes, symlinks / junctions) for catalog, `third_party` scanning, and index storage.
+   - Cross-platform `mmap` / read-only file mapping for compact fulltext and quantized vector shards.
+   - Windows IPC transport (Named Pipe equivalent of `catalog.sock`) and Win32 `--embed` / Lico host integration, verified via CI and GitHub Release builds (`dcue-windows-x86_64.exe`).
